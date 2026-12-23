@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+dist/
+.config
+cli-device.json
+*.key
+.env
+.env.*
