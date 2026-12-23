@@ -3,13 +3,8 @@
 # Licensed under the Apache License, Version 2.0
 """Density Brain.
 
-Blue rain, a centered blue ASCII brain, and the word Density in gold
-over it. Enter opens a chat on the next screen. ^N is a new thread,
-^R lists logged threads, ^P opens a project.
-
-Chat needs a device key. The CLI shows an 8-digit code, and a person
-already signed in at Account Centre → Secrets → OAuth enters it.
-The key ends after 7 days without use.
+A terminal client. Local screens and files stay on this computer.
+A signed-in chat is sent to the hub.
 """
 
 from __future__ import annotations
