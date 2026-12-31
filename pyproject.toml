@@ -1,0 +1,32 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "brain"
+description = "A terminal client for Density Brain."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Density Systems" }]
+dynamic = ["version"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/DensitySystems/brain"
+Source = "https://github.com/DensitySystems/brain"
+
+[project.scripts]
+brain = "brain_cli.commands.update:main"
+
+[tool.hatch.version]
+path = "brain_cli/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+only-include = ["brain_cli"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"brain" = "brain_cli/legacy_brain.py"
+
+[tool.hatch.build.targets.sdist]
+include = ["brain_cli", "brain", "install", "pyproject.toml", "README.md", "LICENSE"]
