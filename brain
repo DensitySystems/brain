@@ -3,36 +3,43 @@
 # Licensed under the Apache License, Version 2.0
 """Density Brain.
 
-A terminal client. Local screens and files stay on this computer.
-A signed-in chat is sent to the hub.
+A terminal client. A signed-in chat is sent to the hub. When a folder is
+open, the file names and the files Brain reads are part of that chat.
 """
 
 from __future__ import annotations
 
+import argparse
 import base64
-import curses
 import datetime
+import difflib
 import hashlib
-import re
 import json
 import locale
 import math
 import os
+import re
 import shutil
-import subprocess
 import sys
-import tempfile
 import threading
 import time
 import tomllib
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 try:
+    import curses
+except ImportError:  # Windows without windows-curses: the commands still work.
+    curses = None
+try:
     import termios
 except ImportError:
     termios = None
+
+VERSION = "0.2.0"
+USER_AGENT = "Density-Brain-CLI/" + VERSION
 
 # Printable ASCII, the ascii charset of the digital-rain pattern
 # (nojvek/matrix-rain). Recolored here from green to blue.
@@ -96,7 +103,7 @@ GOLDS = [58, 94, 130, 136, 172, 178, 179, 180, 214, 215, 220, 221, 222]
 PULSE = [111, 117, 147, 153, 189, 195]
 PULSE_BAND = 0.18
 BADGE = (
-    "Density Brain CLI v0.1.0",
+    "Density Brain CLI v" + VERSION,
     "densitysystems.tech",
     "github.com/densitysystems/",
 )
@@ -128,12 +135,22 @@ SEEDS = (
         "To answer, reply with the message and no TOOL line.\n",
     ),
 )
+REFUSED = "That change was not allowed. "
 FILE_BEGIN = "<<<FILE>>>"
 FILE_END = "<<<END>>>"
+PLAIN_SEED = (
+    "You are Density Brain. Answer the person directly and plainly. "
+    "No folder is open, so you cannot read or write files."
+)
+FIRST_TURN = 'Reply to the latest user message.'
+PROMPT_CAP = 8000  # The hub refuses a longer prompt.
+MAX_STEPS = 8
 TOOL_KINDS = ("read", "list", "edit", "search")
 DENY_TOOLS = ("run_terminal_command", "run_terminal_cmd", "web_search", "web_fetch")
 TAIL_BYTES = 4_000_000
 MSG_CAP = 300
+# Exit codes for the commands.
+OK, FAILED, USAGE, SIGNED_OUT, STOPPED = 0, 1, 2, 3, 130
 BODY_CAP = 12_000
 
 
@@ -141,7 +158,6 @@ def word_rows() -> list[str]:
     return [line.rstrip() for line in WORD_RAW.splitlines() if line.strip()]
 
 
-BADGE_X = 12
 BADGE_GAP = 8
 
 
@@ -209,8 +225,38 @@ def read_tail(path: Path, limit: int = TAIL_BYTES) -> str:
     return data.decode("utf-8", errors="replace")
 
 
+def clean(text: str) -> str:
+    """Drop control characters, so a reply or a file cannot drive the terminal."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
+    return "".join(ch for ch in text if ch == "\n" or unicodedata.category(ch) != "Cc")
+
+
+def cells(text: str) -> int:
+    """Columns the text takes. Wide characters take two, combining marks none."""
+    if text.isascii():
+        return len(text)
+    total = 0
+    for ch in text:
+        if unicodedata.combining(ch) or unicodedata.category(ch) in ("Mn", "Cf"):
+            continue
+        total += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+    return total
+
+
+def cell_cut(text: str, width: int) -> int:
+    """How many characters fit in width columns."""
+    if text.isascii():
+        return min(len(text), max(0, width))
+    used = 0
+    for index, ch in enumerate(text):
+        used += cells(ch)
+        if used > width:
+            return index
+    return len(text)
+
+
 def clip_body(text: str) -> str:
-    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    text = clean(text).strip()
     if len(text) <= BODY_CAP:
         return text
     return text[:BODY_CAP] + "\n..."
@@ -252,7 +298,7 @@ def density_title(path: Path) -> str:
             continue
         body = str(rec.get("text") or "").strip()
         first = body.splitlines()[0].strip() if body else ""
-        return first[:80] or "Thread"
+        return clean(first)[:80] or "Thread"
     return "Thread"
 
 
@@ -293,13 +339,17 @@ def seed_dir() -> Path:
     return path
 
 
-def seed_text() -> str:
-    parts: list[str] = []
+def seed_text(folder: Path | None) -> str:
+    """The seed files. The two built-in ones only make sense with a folder open."""
+    builtin = {name for name, _body in SEEDS}
+    parts: list[str] = [] if folder else [PLAIN_SEED]
     try:
         files = sorted(seed_dir().glob("*.md"))
     except OSError:
-        return ""
+        files = []
     for file in files:
+        if folder is None and file.name in builtin:
+            continue
         try:
             text = file.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeError):
@@ -310,7 +360,7 @@ def seed_text() -> str:
 
 
 def thread_rows(limit: int = 40) -> list[dict]:
-    """Density threads only. No logs at all means the list is only '..'."""
+    """Density threads only, newest first."""
     found: list[tuple[float, dict]] = []
     try:
         folder = log_dir()
@@ -329,30 +379,52 @@ def thread_rows(limit: int = 40) -> list[dict]:
             found.append((stamp, {
                 "title": density_title(path),
                 "kind": "density",
+                "id": path.stem,
                 "path": str(path),
                 "when": when,
             }))
     found.sort(key=lambda item: item[0], reverse=True)
-    rows = [item for _stamp, item in found[:limit]]
-    up = {"title": "..", "kind": "up"}
-    if not rows:
-        return [up]
-    return [up, *rows]
+    return [item for _stamp, item in found[:limit]]
+
+
+def load_config() -> dict:
+    path = app_home() / "config.toml"
+    if not path.is_file():
+        return {}
+    with path.open("rb") as handle:
+        return tomllib.load(handle)
+
+
+def config_value(table: str, name: str):
+    try:
+        part = load_config().get(table)
+    except (OSError, tomllib.TOMLDecodeError):
+        return None
+    return part.get(name) if isinstance(part, dict) else None
 
 
 def project_rows() -> list[dict]:
-    if not PROJECTS.is_dir():
-        return []
+    """The folder brain was started in, then the projects folder, newest first."""
+    here = Path.cwd()
+    rows = [{"title": f"this folder ({tilde(here)})", "cwd": str(here)}]
+    base = Path(str(config_value("projects", "dir") or PROJECTS)).expanduser()
     dirs = []
-    for path in PROJECTS.iterdir():
-        if path.is_dir() and not path.name.startswith("."):
-            try:
-                stamp = path.stat().st_mtime
-            except OSError:
-                continue
-            dirs.append((stamp, path))
+    try:
+        for path in base.iterdir():
+            if path.is_dir() and not path.name.startswith("."):
+                dirs.append((path.stat().st_mtime, path))
+    except OSError:
+        pass
     dirs.sort(reverse=True)
-    return [{"title": path.name, "cwd": str(path)} for _stamp, path in dirs[:40]]
+    return rows + [{"title": path.name, "cwd": str(path)} for _stamp, path in dirs[:40]]
+
+
+def tilde(path: Path) -> str:
+    try:
+        rest = path.relative_to(HOME)
+    except ValueError:
+        return str(path)
+    return "~" if str(rest) == "." else str(Path("~") / rest)
 
 
 def clip(text: str, width: int) -> str:
@@ -363,80 +435,44 @@ def clip(text: str, width: int) -> str:
     return text[:width]
 
 
-def chat_prompt(messages: list[dict]) -> str:
-    parts: list[str] = []
-    visible = [msg for msg in messages if msg.get("role") != "seed"]
-    for msg in visible[-16:]:
-        role = "user" if msg.get("role") == "you" else "assistant"
-        text = str(msg.get("text") or "").strip()
-        if len(text) > 4000:
-            text = text[:4000] + "\n..."
-        if text:
-            parts.append(f"{role}: {text}")
-    parts.append("Reply to the latest user message.")
-    return "\n\n".join(parts)
-
-
-def reply_text(raw: str) -> str:
-    raw = raw.strip()
-    if not raw:
-        return ""
-    try:
-        data = json.loads(raw)
-    except json.JSONDecodeError:
-        return raw
-    if not isinstance(data, dict):
-        return ""
-    for key in ("text", "result"):
-        value = data.get(key)
-        if isinstance(value, str) and value.strip():
-            return value.strip()
-    return ""
-
-
 def load_mcp_url() -> str:
     """MCP door from the app home. Sign-in supplies the key."""
-    url = MCP_URL
-    path = app_home() / "config.toml"
-    if path.is_file():
-        with path.open("rb") as handle:
-            data = tomllib.load(handle)
-        mcp = data.get("mcp") if isinstance(data, dict) else None
-        if isinstance(mcp, dict):
-            raw_url = str(mcp.get("url") or "").strip()
-            if raw_url:
-                url = raw_url
+    mcp = load_config().get("mcp")
+    url = str(mcp.get("url") or "").strip() if isinstance(mcp, dict) else ""
+    url = url or MCP_URL
     if not url.startswith("https://") or not url.endswith("/mcp"):
         raise ValueError("bad mcp url")
     return url
 
 
-def landing_file(raw: str) -> Path | None:
-    root = LANDING.resolve()
+def inside(folder: Path, raw: str) -> Path | None:
+    """A path Brain may touch: in the open folder, not hidden, not the app home."""
+    root = folder.resolve()
     target = (root / raw).resolve()
     if not target.is_relative_to(root):
         return None
-    if ".git" in target.relative_to(root).parts:
+    if any(part.startswith(".") for part in target.relative_to(root).parts):
+        return None
+    if target.is_relative_to(app_home().resolve()):
         return None
     return target
 
 
 def tool_line(reply: str) -> tuple[str, str] | None:
+    """The first TOOL line. Brain often says a sentence before it."""
     for line in reply.splitlines():
         stripped = line.strip()
-        if not stripped:
-            continue
         if FILE_BEGIN in stripped:
             return None
-        parts = stripped.split(" ")
+        parts = stripped.split(None, 2)
         if len(parts) < 2 or parts[0] != "TOOL":
-            return None
+            continue
         kind = parts[1]
         if kind in DENY_TOOLS:
             return kind, ""
-        if len(parts) != 3 or kind not in TOOL_KINDS or not parts[2]:
-            return None
-        return kind, parts[2]
+        arg = parts[2].strip() if len(parts) == 3 else ""
+        if kind in TOOL_KINDS and (arg or kind == "list"):
+            return kind, arg or "."
     return None
 
 
@@ -466,52 +502,101 @@ def folder_list(path: Path) -> str:
     return "\n".join(names)
 
 
-def brain_prompt(messages: list[dict], note: str) -> str:
-    try:
-        listing = folder_list(LANDING)
-    except OSError:
-        listing = ""
-    head = seed_text() + "\n\nFiles:\n" + listing + "\n\n"
-    history = chat_prompt(messages)
-    if note:
-        history += "\n\nTool result:\n" + note
-    room = 8000 - len(head)
-    if room < 200:
-        return head[:8000]
-    if len(history) > room:
-        history = history[-room:]
-    return head + history
+def latest_text(messages: list[dict]) -> str:
+    for msg in reversed(messages):
+        if msg.get("role") == "you":
+            return str(msg.get("text") or "")
+    return ""
 
 
-def apply_tool(kind: str, arg: str, reply: str) -> str:
-    if kind in DENY_TOOLS:
-        return "That tool is denied."
-    if kind == "search":
-        hits: list[str] = []
-        root = LANDING.resolve()
-        for path in root.rglob("*"):
-            if not path.is_file() or any(part.startswith(".") for part in path.parts):
-                continue
-            if ".git" in path.relative_to(root).parts:
-                continue
+def prompt_head(folder: Path | None) -> str:
+    head = seed_text(folder)
+    if folder is not None:
+        try:
+            listing = folder_list(folder)
+        except OSError:
+            listing = ""
+        head += "\n\nFiles:\n" + listing
+    return head + "\n\n"
+
+
+def message_room(folder: Path | None) -> int:
+    """The longest message that fits whole. Leaves space for a file Brain reads."""
+    return max(500, PROMPT_CAP - len(prompt_head(folder)) - 200 - (2000 if folder else 0))
+
+
+def brain_prompt(messages: list[dict], steps: list[str], folder: Path | None) -> str:
+    """The seed, the latest message whole, then as much history as fits."""
+    head = prompt_head(folder)[: PROMPT_CAP // 2]
+    last = max((i for i, msg in enumerate(messages) if msg.get("role") == "you"), default=-1)
+    latest = "user: " + str(messages[last]["text"]).strip() if last >= 0 else ""
+    tail = "\n\n" + FIRST_TURN
+    room = PROMPT_CAP - len(head) - len(latest) - len(tail)
+    kept: list[str] = []
+    for step in reversed(steps):  # The newest tool results matter most.
+        if room < 80:
+            break
+        part = "\n\n" + step
+        if len(part) > room:
+            part = part[: room - 20] + "\nThis was cut."
+        kept.insert(0, part)
+        room -= len(part)
+    older: list[str] = []
+    for msg in reversed(messages[:max(0, last)]):
+        if msg.get("role") not in ("you", "brain"):
+            continue
+        text = str(msg.get("text") or "").strip()
+        if len(text) > 2000:
+            text = text[:2000] + "\n..."
+        part = ("user: " if msg["role"] == "you" else "assistant: ") + text + "\n\n"
+        if len(part) > room:
+            break
+        older.insert(0, part)
+        room -= len(part)
+    return head + "".join(older) + latest + "".join(kept) + tail
+
+
+def search_folder(folder: Path, word: str) -> str:
+    hits: list[str] = []
+    root = folder.resolve()
+    for base, dirs, files in os.walk(root):
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__"))
+        for name in sorted(files):
+            rel = (Path(base) / name).relative_to(root)
+            path = inside(folder, str(rel))
             try:
+                if path is None or path.stat().st_size > 1_000_000:
+                    continue
                 text = path.read_text(encoding="utf-8")
             except (OSError, UnicodeError):
                 continue
             for number, line in enumerate(text.splitlines(), start=1):
-                if arg in line:
-                    hits.append(f"{path.relative_to(root)}:{number}:{line.strip()}")
+                if word.lower() in line.lower():
+                    hits.append(f"{rel}:{number}:{line.strip()[:200]}")
                     if len(hits) >= 20:
                         return "\n".join(hits)
-        return "\n".join(hits) or "No matches."
-    path = landing_file(arg or ".")
+    return "\n".join(hits) or "No matches."
+
+
+def change_lines(old: str, new: str) -> list[str]:
+    lines = difflib.unified_diff(old.splitlines(), new.splitlines(), lineterm="", n=2)
+    return [line for line in lines if not line.startswith(("---", "+++"))]
+
+
+def apply_tool(kind: str, arg: str, reply: str, folder: Path, approve=None) -> str:
+    """Run one step. approve(arg, diff lines) decides whether a file is written."""
+    if kind in DENY_TOOLS:
+        return "That tool is denied."
+    if kind == "search":
+        return search_folder(folder, arg)
+    path = inside(folder, arg)
     if path is None:
-        return "That path is outside the folder."
+        return "That path is outside the folder or hidden."
     if kind == "list":
         if not path.is_dir():
             return "That path is not a folder."
         try:
-            return folder_list(path)
+            return folder_list(path) or "Empty."
         except OSError:
             return "That folder could not be read."
     if kind == "read":
@@ -523,11 +608,16 @@ def apply_tool(kind: str, arg: str, reply: str) -> str:
             return "That file could not be read."
         if len(text) <= 4000:
             return text
-        head = text[:4000]
-        return head + ("" if head.endswith("\n") else "\n") + "This read was cut."
+        return text[:4000] + "\nThis read was cut."
     body = file_body(reply)
     if body is None:
         return "The reply had no file."
+    try:
+        old = path.read_text(encoding="utf-8") if path.exists() else ""
+    except (OSError, UnicodeError):
+        return "That file could not be read, so it was not replaced."
+    if approve is None or not approve(arg, change_lines(old, body)):
+        return REFUSED + arg + " was not written. Do not try it again. Say in words what you would change."
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(body, encoding="utf-8")
@@ -536,16 +626,31 @@ def apply_tool(kind: str, arg: str, reply: str) -> str:
     return "Wrote " + arg
 
 
+class BrainError(Exception):
+    """A failure in words the person can act on."""
+
+
+class SignInNeeded(BrainError):
+    pass
+
+
+class BadUsage(BrainError):
+    pass
+
+
 def mcp_text(message: dict) -> str:
-    result = message.get("result")
+    fault = message.get("error") if isinstance(message, dict) else None
+    if isinstance(fault, dict):
+        raise BrainError("The hub refused that: " + clean(str(fault.get("message") or "no reason given"))[:200])
+    result = message.get("result") if isinstance(message, dict) else None
     if not isinstance(result, dict):
-        raise ValueError("shape")
-    if result.get("isError"):
-        raise ValueError("refused")
+        raise BrainError("The hub sent an answer this version cannot read.")
     content = result.get("content") or []
     raw = ""
     if content and isinstance(content[0], dict):
         raw = str(content[0].get("text") or "")
+    if result.get("isError"):
+        raise BrainError("Brain said: " + (clean(raw)[:200] or "it could not answer."))
     structured = result.get("structuredContent")
     if isinstance(structured, dict) and isinstance(structured.get("text"), str):
         return structured["text"]
@@ -574,7 +679,7 @@ def mcp_chat(url: str, key: str, prompt: str) -> str:
             "Authorization": "Bearer " + key,
             "Content-Type": "application/json",
             "Accept": "application/json",
-            "User-Agent": "Density-Brain-CLI/0.1",
+            "User-Agent": USER_AGENT,
         },
     )
     try:
@@ -582,42 +687,57 @@ def mcp_chat(url: str, key: str, prompt: str) -> str:
             message = json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
-            raise PermissionError("denied") from None
-        if exc.code in (502, 503):
-            raise ConnectionError("down") from None
-        raise ConnectionError("answer") from None
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-        raise ConnectionError("answer") from None
+            raise SignInNeeded("Brain did not accept this sign-in.") from None
+        if exc.code == 429:
+            raise BrainError("Brain is busy. Try again in a moment.") from None
+        if exc.code in (502, 503, 504):
+            raise BrainError(f"Brain is down right now ({exc.code}).") from None
+        raise BrainError(f"The hub answered with an error ({exc.code}).") from None
+    except TimeoutError:
+        raise BrainError("Brain took longer than 150 seconds.") from None
+    except ValueError:
+        raise BrainError("The hub sent an answer this version cannot read.") from None
+    except OSError as exc:
+        if isinstance(getattr(exc, "reason", None), TimeoutError):
+            raise BrainError("The hub did not pick up in time.") from None
+        raise BrainError("Could not reach the hub. Check your connection.") from None
     return mcp_text(message)
 
 
-def ask_density(messages: list[dict], running=None) -> tuple[str, str]:
-    """One reply from the MCP server named in the app home."""
+def ask_density(messages: list[dict], folder: Path | None = None, running=None, approve=None, on_step=None) -> str:
+    """One finished reply. Raises BrainError. Returns "" when it was stopped."""
     try:
         url = load_mcp_url()
-    except (OSError, ValueError, tomllib.TOMLDecodeError):
-        return "", "Density could not read its app home."
+    except (OSError, ValueError):
+        raise BrainError(f"{app_home() / 'config.toml'} has a bad [mcp] url or is not valid TOML.") from None
     record = read_device()
     if record is None or device_idle(record["lastUsedAt"]):
-        return "", "sign in again"
+        raise SignInNeeded("Not signed in.")
     key = record["key"]
-    note = ""
-    for _ in range(4):
+    steps: list[str] = []
+    refused = False
+    for _ in range(MAX_STEPS):
+        reply = mcp_chat(url, key, brain_prompt(messages, steps, folder)).replace(key, "")
         if running is not None and not running():
-            return "", ""
-        try:
-            reply = mcp_chat(url, key, brain_prompt(messages, note))
-        except PermissionError:
-            return "", "Brain did not accept the key."
-        except (ConnectionError, ValueError):
-            return "", "Brain did not answer."
-        reply = reply.replace(key, "")
-        tool = tool_line(reply)
+            return ""
+        tool = tool_line(reply) if folder else None
         if tool is None:
-            text = reply.strip()
-            return (text or "no reply"), ""
-        note = apply_tool(tool[0], tool[1], reply)
-    return (note or "Stopped after several steps."), ""
+            text = clean(reply).strip()
+            if not text:
+                raise BrainError("Brain sent an empty reply.")
+            return text
+        kind, arg = tool
+        note = apply_tool(kind, arg, reply, folder, approve)
+        if running is not None and not running():
+            return ""
+        if note.startswith(REFUSED):
+            if refused:
+                raise BrainError(f"Brain still wants to change {clean(arg)[:80]}, and that was not allowed.")
+            refused = True
+        if on_step is not None:
+            on_step(f"{clean(arg)[:80]} not changed" if note.startswith(REFUSED) else note if note.startswith("Wrote ") else f"{kind} {clean(arg)[:80]}")
+        steps.append(f"assistant: TOOL {kind} {arg}\nTool result:\n{note}")
+    raise BrainError(f"Brain used {MAX_STEPS} steps without an answer. Try a narrower question.")
 
 
 DEVICE_IDLE = datetime.timedelta(days=7)
@@ -632,7 +752,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def account_origin() -> str:
     raw = os.environ.get("BRAIN_ACCOUNT_ORIGIN", "https://densitysystems.tech").strip().rstrip("/")
-    if raw.startswith("https://") or raw.startswith("http://"):
+    if raw.startswith("https://") or re.match(r"http://(localhost|127\.0\.0\.1)(:\d+)?$", raw):
         return raw
     return "https://densitysystems.tech"
 
@@ -753,7 +873,7 @@ def account_request(
         headers={
             "Accept": "application/json",
             "Content-Type": "application/json",
-            "User-Agent": "Density-Brain-CLI/0.1",
+            "User-Agent": USER_AGENT,
             **(headers or {}),
         },
     )
@@ -784,12 +904,17 @@ def touch_device() -> str:
         "/api/cli/device/use",
         headers={"Authorization": "Bearer " + record["key"]},
     )
-    if status == 200:
-        save_device(record["key"], datetime.datetime.now(datetime.timezone.utc).isoformat())
-        return ""
+    now = read_device()
+    if now is None or now["key"] != record["key"]:  # Signed out meanwhile.
+        return "" if now else "sign in again"
     if status in (401, 403):
         clear_device()
         return "sign in again"
+    if status == 200:
+        try:
+            save_device(record["key"], datetime.datetime.now(datetime.timezone.utc).isoformat())
+        except OSError:
+            pass
     return ""
 
 
@@ -808,7 +933,67 @@ def exchange_api_key(client_id: str, api_key: str) -> tuple[int, dict]:
     )
 
 
-def key_code(key: int | str) -> int | str:
+def store_key(body: dict) -> str:
+    """Save the key a sign-in returned. Returns what went wrong, or nothing."""
+    key = body.get("key")
+    if not isinstance(key, str) or DEVICE_KEY_BODY.fullmatch(key) is None:
+        return "The sign-in did not return a device key."
+    try:
+        save_device(key, datetime.datetime.now(datetime.timezone.utc).isoformat())
+    except (OSError, ValueError):
+        return f"The key could not be saved in {app_home()}."
+    return ""
+
+
+def key_sign_in(client_id: str, api_key: str) -> str:
+    status, body = exchange_api_key(client_id, api_key)
+    if status == 0:
+        return "Could not reach Account Centre. Check your connection."
+    if status == 404:
+        return "Account Centre does not have this sign-in yet."
+    if status != 200:
+        return _short_error(body, "That sign-in was not accepted.")
+    return store_key(body)
+
+
+def code_sign_in(show_code, live=lambda: True) -> str:
+    """The 8-digit sign-in. show_code gets the code. Returns an error, or nothing."""
+    deadline = time.monotonic() + CODE_WAIT.total_seconds()
+    secret, status, body = "", 0, {}
+    for _ in range(3):
+        secret = new_device_secret()
+        status, body = register_device_code(secret)
+        if status != 409 or not live():
+            break
+    if status == 0:
+        return "Could not reach Account Centre. Check your connection."
+    if status == 404:
+        return "Account Centre does not have this sign-in yet."
+    code = body.get("userCode")
+    if status != 200 or not isinstance(code, str) or len(code) != 8 or not code.isdigit():
+        return _short_error(body, "Account Centre did not issue a code.")
+    show_code(format_user_code(code))
+    while live() and time.monotonic() < deadline:
+        status, body = poll_device_code(secret)
+        state = body.get("status")
+        if not live():
+            return ""
+        if status == 200 and state == "approved":
+            return store_key(body)
+        if status == 200 and state == "used":
+            return "That sign-in already finished."
+        if status == 200 and state == "expired":
+            break
+        if status == 503:
+            return _short_error(body, "CLI sign-in is not available yet.")
+        interval = body.get("interval")
+        wake = time.monotonic() + max(1, min(interval if isinstance(interval, int) else 2, 10))
+        while live() and time.monotonic() < wake:
+            time.sleep(0.2)
+    return "That code expired." if live() else ""
+
+
+def key_code(key):
     """get_wch returns Ctrl and Enter as one-character strings, not key ints."""
     if isinstance(key, str) and len(key) == 1:
         code = ord(key)
@@ -818,28 +1003,79 @@ def key_code(key: int | str) -> int | str:
 
 
 def wrap_text(text: str, width: int) -> list[str]:
+    """Wrap to columns. A list item or an indented line keeps its indent."""
     width = max(1, width)
     lines: list[str] = []
     for para in text.split("\n"):
-        if not para:
-            lines.append("")
-            continue
-        while len(para) > width:
-            cut = para.rfind(" ", 0, width + 1)
+        lead = re.match(r"\s*(?:[-*\u2022]\s+|\d{1,3}[.)]\s+)?", para).group()
+        hang = " " * len(lead) if len(lead) < width // 2 else ""
+        while cells(para) > width:
+            fit = max(1, cell_cut(para, width))
+            cut = para.rfind(" ", len(hang) + 1, fit + 1)
             if cut <= 0:
-                cut = width
+                cut = fit
             lines.append(para[:cut].rstrip())
-            para = para[cut:].lstrip(" ")
+            para = hang + para[cut:].lstrip(" ")
         lines.append(para)
-    return lines or [""]
+    return lines
+
+
+def layout(text: str, width: int) -> list[tuple[str, str]]:
+    """Light Markdown: (style, line). Styles are text, head, code."""
+    out: list[tuple[str, str]] = []
+    code = False
+    for line in text.split("\n"):
+        if line.strip().startswith("```"):
+            code = not code
+            continue
+        if code:
+            rest = line
+            while True:
+                cut = max(1, cell_cut(rest, max(1, width - 2)))
+                out.append(("code", "  " + rest[:cut]))
+                rest = rest[cut:]
+                if not rest:
+                    break
+            continue
+        head = re.match(r"#{1,6}\s+(.*)", line)
+        style = "head" if head else "text"
+        plain = re.sub(r"\*\*(\S(?:.*?\S)?)\*\*", r"\1", head.group(1) if head else line)
+        out += [(style, part) for part in wrap_text(plain, width)]
+    return out
+
+
+def new_log_path() -> Path:
+    folder = log_dir()
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    path = folder / f"{stamp}.jsonl"
+    extra = 2
+    while path.exists():
+        path = folder / f"{stamp}-{extra}.jsonl"
+        extra += 1
+    return path
+
+
+def append_log(path: Path, role: str, text: str) -> None:
+    line = json.dumps({"role": role, "text": text}, ensure_ascii=False) + "\n"
+    fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as handle:
+        handle.write(line)
 
 
 class Landing:
-    def __init__(self, stdscr: curses.window):
+    def __init__(self, stdscr: curses.window, folder: Path | None = None, art: bool = True):
         self.scr = stdscr
+        self.folder = folder
+        self.art = art
         self.tick = 0
         self.buffer = ""
-        self.mode = "home"  # home | threads | projects | chat | signin | auth | key
+        self.cursor = 0
+        self.sent: list[str] = []
+        self.sent_at = 0
+        self.mode = "home"  # home | threads | projects | chat | signin | auth | key | help
+        self.help_from = "home"
+        self.in_chat = False
+        self.quitting = False
         self.device_ready = device_locally_live()
         self.home_focus = "type" if self.device_ready else "signin"
         self.sign_choice = 0
@@ -877,11 +1113,12 @@ class Landing:
         self._wrap_key: tuple | None = None
         self._wrapped: list[tuple[str, str]] = []
         self.waiting = False
+        self.wait_from = 0.0
         self.reply_gen = 0
         self._reply_lock = threading.Lock()
-        self._proc_lock = threading.Lock()
-        self._reply_box: tuple[str, str] | None = None
-        self._reply_proc: subprocess.Popen[bytes] | None = None
+        self._reply_box: list[tuple[int, str, str]] = []
+        self.asking: dict | None = None  # A file change waiting for y or n.
+        self.allow_all = False
 
     def setup(self) -> None:
         if termios is not None:
@@ -891,7 +1128,16 @@ class Landing:
                 termios.tcsetattr(sys.stdin, termios.TCSANOW, attr)
             except termios.error:
                 pass
-        curses.curs_set(0)
+        try:
+            curses.curs_set(0)
+        except curses.error:
+            pass
+        if hasattr(curses, "set_escdelay"):
+            curses.set_escdelay(25)
+        if os.name != "nt":
+            curses.nonl()  # Enter is 13, so a pasted or typed ^J can be a new line.
+            sys.stdout.write("\033[?2004h")
+            sys.stdout.flush()
         self.scr.nodelay(True)
         self.scr.timeout(FRAME_MS)
         self.scr.keypad(True)
@@ -900,32 +1146,41 @@ class Landing:
             curses.use_default_colors()
         except curses.error:
             pass
+        colors = getattr(curses, "COLORS", 0)
+        self.colored = colors >= 8 and not os.environ.get("NO_COLOR")
+        wide = colors >= 256
         blues = BLUES
         golds = GOLDS
         pulses = PULSE
-        if curses.COLORS < 256:
+        if not wide:
             blues = [curses.COLOR_BLUE, curses.COLOR_CYAN, curses.COLOR_WHITE]
             golds = [curses.COLOR_YELLOW, curses.COLOR_WHITE]
             pulses = [curses.COLOR_CYAN, curses.COLOR_WHITE]
-        budget = max(1, curses.COLOR_PAIRS - 1)
+        budget = max(1, getattr(curses, "COLOR_PAIRS", 0) - 9)
         self._pairs = self._init_colors(blues[:budget], 1)
         used = self._pairs
         self._gold_pairs = self._init_colors(golds[: max(0, budget - used)], 1 + used)
         used += self._gold_pairs
         self._pulse_pairs = self._init_colors(pulses[: max(0, budget - used)], 1 + used)
         used += self._pulse_pairs
-        wide = curses.COLORS >= 256
-        self._user_pair = self._init_block(1 + used, 195 if wide else curses.COLOR_WHITE, 17 if wide else curses.COLOR_BLUE)
-        self._assist_pair = self._init_block(
-            2 + used,
-            252 if wide else curses.COLOR_WHITE,
-            236 if wide else curses.COLOR_BLACK,
-        )
+        def block(fg: int, bg: int, basic_fg: int, basic_bg: int) -> int:
+            nonlocal used
+            used += 1
+            return self._init_block(used, fg if wide else basic_fg, bg if wide else basic_bg)
+
+        self._user_pair = block(195, 17, curses.COLOR_WHITE, curses.COLOR_BLUE)
+        self._assist_pair = block(252, 236, curses.COLOR_WHITE, curses.COLOR_BLACK)
+        self._code_pair = block(222, 234, curses.COLOR_YELLOW, curses.COLOR_BLACK)
+        self._hint_pair = block(110, -1, curses.COLOR_CYAN, -1)
+        self._bad_pair = block(210, -1, curses.COLOR_RED, -1)
+        self._good_pair = block(114, -1, curses.COLOR_GREEN, -1)
         if self.device_ready:
             threading.Thread(target=self._confirm_device, daemon=True).start()
 
     def _init_colors(self, colors: list[int], start: int) -> int:
         made = 0
+        if not self.colored:
+            return 0
         for offset, color in enumerate(colors):
             slot = start + offset
             if slot >= curses.COLOR_PAIRS:
@@ -941,13 +1196,16 @@ class Landing:
         return made
 
     def _init_block(self, slot: int, fg: int, bg: int) -> int:
-        if slot >= curses.COLOR_PAIRS:
+        if not self.colored or slot >= curses.COLOR_PAIRS:
             return 0
         try:
             curses.init_pair(slot, fg, bg)
         except curses.error:
             return 0
         return slot
+
+    def hint(self) -> int:
+        return curses.color_pair(self._hint_pair)
 
     def pair(self, index: int, bold: bool = False) -> int:
         slot = 1 + (index % max(1, self._pairs))
@@ -989,7 +1247,7 @@ class Landing:
         if room <= 0:
             return
         try:
-            self.scr.addstr(y, x, text[:room], attr)
+            self.scr.addstr(y, x, text[:cell_cut(text, room)], attr)
         except curses.error:
             pass
 
@@ -1068,6 +1326,14 @@ class Landing:
     def paint_art(self, rows: int, cols: int) -> None:
         footer = 3
         room = max(0, rows - footer)
+        if room < len(self.brain) or cols < max(map(len, self.brain)) + 2:
+            title = BADGE[0]
+            width = len(title) + 6
+            top, left = max(0, room // 2 - 2), max(0, (cols - width) // 2)
+            attr = self.gold(max(0, self._gold_pairs - 1), bold=True)
+            for offset, line in enumerate(("", title, BADGE[1], "")):
+                self.put(top + offset, left, line.center(width), attr)
+            return
         word = self.word
         brain = self.brain
         if room < 6 or not word or not brain:
@@ -1129,20 +1395,22 @@ class Landing:
                 self.put(y, left + bx, ch, attr)
 
     def paint_badge(self, rows: int, cols: int) -> None:
-        inner = max(len(line) for line in BADGE)
-        width, height = badge_metrics()
-        left = BADGE_X
-        top = rows - BADGE_GAP - height
-        if top < 0 or left + width >= cols:
-            return
+        """Boxed beside the brain when there is room, else one line under it."""
+        side = (cols - max(map(len, self.brain))) // 2
+        if rows - 3 < len(self.brain) or side < 0:
+            return  # The small title already says it.
         attr = self.gold(max(0, self._gold_pairs - 1), bold=True)
-        for y in range(top, top + height):
-            self.put(y, left, " " * width, attr)
-        bar = "+" + "-" * (inner + 2) + "+"
+        width, height = badge_metrics()
+        if side < width + 2:
+            line = "   ".join(BADGE[:2])
+            self.put(rows - 3, max(0, (cols - len(line)) // 2), line, attr)
+            return
+        left, top = (side - width) // 2, rows - BADGE_GAP - height
+        bar = "+" + "-" * (width - 2) + "+"
         self.put(top, left, bar, attr)
         self.put(top + height - 1, left, bar, attr)
         for index, line in enumerate(BADGE):
-            self.put(top + 1 + index, left, "| " + line.ljust(inner) + " |", attr)
+            self.put(top + 1 + index, left, "| " + line.ljust(width - 4) + " |", attr)
 
     def paint_sign_prompt(self, rows: int, cols: int) -> int:
         label = "[ sign in ]"
@@ -1155,28 +1423,34 @@ class Landing:
 
     def paint_home_chrome(self, rows: int, cols: int) -> None:
         steady = self.pair(8 if self._pairs > 8 else 0, bold=True)
-        dim = self.pair(3)
-        hint = "^N  new thread     ^R  old thread     ^P  open project"
-        self.put(rows - 2, max(0, (cols - len(hint)) // 2), hint, steady)
+        dim = self.hint()
         if self.mode != "home":
-            tip = "esc back     enter open     type to filter"
+            tip = "enter open    type to filter    esc back"
             self.put(rows - 1, max(0, (cols - len(tip)) // 2), tip, dim)
             return
-        reserved = self.paint_sign_prompt(rows, cols) if not self.device_ready else 0
-        origin = reserved + 2 if reserved else 2
+        full = "^N new thread    ^R threads    ^P open folder    F1 help    ^Q quit"
+        short = "^N new  ^R threads  ^P folder  ^Q quit"
+        hint = full if cols > len(full) + 2 else short
+        self.put(rows - 2, max(0, (cols - len(hint)) // 2), hint, steady)
+        origin = 2
+        if not self.device_ready:
+            origin = self.paint_sign_prompt(rows, cols) + 2
+        self.put(rows - 1, origin, ">", dim)
+        origin += 2
+        typing = self.device_ready or self.home_focus == "type"
+        width = max(1, cols - origin - 2)
+        shown = self.buffer.replace("\n", " ")
+        start = 0
+        while cells(shown[start:self.cursor]) >= width:
+            start += 1
         if self.buffer:
-            width = max(1, cols - origin - 2)
-            line = self.buffer[-width:]
-            typing = self.device_ready or self.home_focus == "type"
-            self.put(rows - 1, origin, line, steady if typing else dim)
-            if typing and (self.tick // 2) % 8 < 5:
-                self.put(rows - 1, min(cols - 2, origin + len(line)), " ", steady | curses.A_REVERSE)
-            return
-        tip = self.message or "type, then enter"
-        if reserved:
-            self.put(rows - 1, origin, tip, dim)
-            return
-        self.put(rows - 1, max(0, (cols - len(tip)) // 2), tip, dim)
+            self.put(rows - 1, origin, shown[start:], steady if typing else dim)
+        else:
+            tip = self.message or ("esc returns to the chat" if self.in_chat else "ask Brain something")
+            self.put(rows - 1, origin + 1, tip, dim)
+        if typing and (self.tick // 2) % 8 < 5:
+            under = shown[self.cursor:self.cursor + 1] or " "
+            self.put(rows - 1, origin + cells(shown[start:self.cursor]), under, steady | curses.A_REVERSE)
 
     def paint_takeover(
         self,
@@ -1196,10 +1470,10 @@ class Landing:
         top = max(0, (rows - height) // 2)
         left = max(0, (cols - width) // 2)
         gold = self.gold(max(0, self._gold_pairs - 1), bold=True)
-        dim = self.pair(3)
+        dim = self.hint()
         inner = width - 4
         for y in range(top, top + height):
-            self.put(y, left, " " * width, gold)
+            self.put(y, left, "|" + " " * (width - 2) + "|", gold)
         bar = "+" + "-" * (width - 2) + "+"
         self.put(top, left, bar, gold)
         self.put(top + height - 1, left, bar, gold)
@@ -1212,25 +1486,16 @@ class Landing:
             marked = line.startswith(">")
             bright = marked or (highlights is not None and index in highlights)
             text = line.ljust(inner)[:inner]
-            self.put(y, left, "| " + text + " |", gold if bright else dim)
+            self.put(y, left + 2, text, gold if bright else dim)
         foot_text = foot.ljust(inner)[:inner]
-        self.put(top + height - 2, left, "| " + foot_text + " |", dim)
+        self.put(top + height - 2, left + 2, foot_text, dim)
 
     def visible_items(self) -> list[dict]:
         needle = self.filter.strip().lower()
-        if not needle:
-            return self.items
-        if self.mode != "threads":
-            return [item for item in self.items if needle in item["title"].lower()]
-        head = [item for item in self.items if item.get("kind") == "up"]
-        rest = [
-            item for item in self.items
-            if item.get("kind") != "up" and needle in item["title"].lower()
-        ]
-        return head + rest
+        return [item for item in self.items if needle in item["title"].lower()]
 
     def paint_overlay(self, rows: int, cols: int) -> None:
-        title = "Old threads" if self.mode == "threads" else "Open project"
+        title = "Threads" if self.mode == "threads" else "Open folder"
         items = self.visible_items()
         if self.selected >= len(items):
             self.selected = max(0, len(items) - 1)
@@ -1239,10 +1504,9 @@ class Landing:
         top = max(1, (rows - height) // 2)
         left = max(1, (cols - inner) // 2)
         attr = self.pair(9 if self._pairs > 9 else 0, bold=True)
-        dim = self.pair(4)
+        dim = self.hint()
         bar = "+" + title + " " + "-" * max(0, inner - len(title) - 3) + "+"
         self.put(top, left, bar[:inner], attr)
-        window = items[max(0, self.selected - (height - 5)):]
         start = max(0, self.selected - (height - 5))
         for slot in range(height - 4):
             y = top + 1 + slot
@@ -1255,17 +1519,17 @@ class Landing:
             label = f"{mark} {item['title']}"
             when = item.get("when") or ""
             room = inner - 4 - len(when)
-            body = clip(label, max(1, room))
-            gap = max(1, inner - 2 - len(body) - len(when))
+            body = label[:cell_cut(label, max(1, room))]
+            gap = max(1, inner - 2 - cells(body) - len(when))
             line = "|" + body + " " * gap + when + "|"
             style = attr if index == self.selected else dim
             self.put(y, left, line[:inner], style)
-        foot = "up down  enter  esc"
-        if self.filter:
-            foot = "/" + self.filter
+        foot = "filter: " + self.filter if self.filter else f"{len(items)} shown"
         foot_line = "+" + foot + " " + "-" * max(0, inner - len(foot) - 3) + "+"
         self.put(top + height - 3, left, foot_line[:inner], attr)
-        empty = "No logged threads" if self.mode == "threads" else "No projects"
+        empty = "No threads yet"
+        if self.items:
+            empty = "Nothing matches"
         if not items:
             self.put(top + 2, left + 2, empty, dim)
 
@@ -1276,91 +1540,158 @@ class Landing:
         text_w = max(4, box_w - 2 * pad)
         return gutter, pad, text_w, box_w
 
-    def canvas_lines(self, width: int) -> list[tuple[str, str]]:
-        last = self.messages[-1]["text"] if self.messages else ""
-        key = (width, len(self.messages), len(last), self.waiting)
+    def canvas_lines(self, width: int) -> list[tuple[str, str, str]]:
+        """(role, style, line) for the whole thread, wrapped to width."""
+        waited = int(time.monotonic() - self.wait_from) if self.waiting else -1
+        key = (width, len(self.messages), waited)
         if key == self._wrap_key:
             return self._wrapped
-        lines: list[tuple[str, str]] = []
-
-        def add_block(role: str, text: str) -> None:
-            lines.append((role, ""))
-            for part in wrap_text(text, width):
-                lines.append((role, part))
-            lines.append((role, ""))
-            lines.append(("", ""))
-
+        lines: list[tuple[str, str, str]] = []
+        before = ""
         for msg in self.messages:
-            role = "you" if msg.get("role") == "you" else msg.get("role")
-            if role == "grok":
-                role = "brain"
-            if role not in ("you", "brain"):
-                continue
-            add_block(role, msg["text"])
-        if lines and lines[-1] == ("", ""):
-            lines.pop()
+            role = msg["role"]
+            if role == "step":
+                if before != "step" and lines:
+                    lines.append(("", "", ""))
+                lines += [(role, "text", part) for part in wrap_text("- " + msg["text"], width)]
+            elif role in ("you", "brain", "error"):
+                if lines:
+                    lines.append(("", "", ""))
+                body = layout(msg["text"], width) if role == "brain" else [
+                    ("text", part) for part in wrap_text(msg["text"], width)
+                ]
+                lines += [(role, style, part) for style, part in body]
+            before = role
         if self.waiting:
-            if lines:
-                lines.append(("", ""))
-            add_block("brain", "...")
-            if lines and lines[-1] == ("", ""):
-                lines.pop()
+            what = "waiting for your answer" if self.asking else "thinking"
+            lines += [("", "", ""), ("step", "text", f"{what} {waited}s")]
         self._wrap_key = key
         self._wrapped = lines
         return lines
 
+    def input_lines(self, cols: int) -> tuple[list[str], int, int]:
+        """The input wrapped hard to the window, with the cursor's row and column."""
+        width = max(4, cols - 5)
+        lines, row, col, line = [], 0, 0, ""
+        for index, ch in enumerate(self.buffer + " "):
+            if ch != "\n" and cells(line + ch) > width:
+                lines.append(line)
+                line = ""
+            if index == self.cursor:
+                row, col = len(lines), cells(line)
+            if ch == "\n":
+                lines.append(line)
+                line = ""
+            elif index < len(self.buffer):
+                line += ch
+        lines.append(line)
+        return lines, row, col
+
+    def chat_view(self, rows: int, cols: int) -> tuple[int, int]:
+        """Rows for the thread, rows for the input."""
+        entry = min(len(self.input_lines(cols)[0]), max(1, min(8, rows // 3)))
+        return max(1, rows - entry - 4), entry
+
     def paint_chat(self, rows: int, cols: int) -> None:
         title_attr = self.pair(9 if self._pairs > 9 else 0, bold=True)
-        dim = self.pair(3)
+        dim = self.hint()
         you_attr = self.pair(len(BLUES) - 1, bold=True)
-        log_attr = self.pair(7 if self._pairs > 7 else 0)
-        user_block = curses.color_pair(self._user_pair) if self._user_pair else you_attr | curses.A_REVERSE
-        assist_block = curses.color_pair(self._assist_pair) if self._assist_pair else log_attr
-        hint = "esc home   ^N new   ^R old" if cols >= 48 else "esc ^N ^R"
-        title = self.message or self.chat_title or "New thread"
-        room = max(1, cols - len(hint) - 6)
-        self.put(0, 2, clip(title, room), title_attr)
-        self.put(0, max(2, cols - len(hint) - 2), hint, dim)
-        rule_y = rows - 3
-        self.put(rule_y, 0, "-" * max(1, cols - 1), dim)
-        view = max(1, rule_y - 1)
+        user_block = curses.color_pair(self._user_pair) if self._user_pair else curses.A_REVERSE
+        assist_block = curses.color_pair(self._assist_pair)
+        code_block = curses.color_pair(self._code_pair)
+        bad = curses.color_pair(self._bad_pair)
+        where = tilde(self.folder) if self.folder else "no folder"
+        where = where if cells(where) <= cols // 2 else "..." + where[-(cols // 2 - 3):]
+        self.put(0, 2, self.chat_title[:cell_cut(self.chat_title, max(1, cols - cells(where) - 7))], title_attr)
+        self.put(0, max(2, cols - cells(where) - 2), where, dim)
+        self.put(1, 0, "-" * max(1, cols - 1), dim)
+        view, entry = self.chat_view(rows, cols)
         gutter, pad, text_w, box_w = self.chat_box(cols)
         lines = self.canvas_lines(text_w)
-        total = len(lines)
-        if self.follow:
-            start = max(0, total - view)
-        else:
-            start = min(self.view_start, max(0, total - view))
-            self.view_start = start
-        band = " " * box_w
-        for slot in range(view):
-            index = start + slot
-            if index >= total:
-                break
-            role, text = lines[index]
-            if role not in ("you", "brain"):
-                continue
-            block = user_block if role == "you" else assist_block
-            self.put(1 + slot, gutter, band, block)
-            if text:
-                self.put(1 + slot, gutter + pad, text, block)
-        self.paint_input(rows, cols, you_attr, dim)
-
-    def paint_input(self, rows: int, cols: int, attr: int, dim: int) -> None:
-        width = max(8, cols - 4)
-        wrapped = wrap_text(self.buffer, width) if self.buffer else [""]
-        shown = wrapped[-2:] if len(wrapped) >= 2 else ["", wrapped[-1]]
-        if len(wrapped) == 1:
-            shown = [wrapped[0], ""]
-        top = rows - 2
-        for offset, line in enumerate(shown):
-            self.put(top + offset, 0, ">", dim)
-            self.put(top + offset, 2, line, attr)
-        last = wrapped[-1] if wrapped else ""
-        cursor_row = top + (1 if len(wrapped) >= 2 else 0)
-        cursor_col = min(cols - 2, 2 + len(last))
+        top = max(0, len(lines) - view)
+        self.view_start = top if self.follow else min(self.view_start, top)
+        for slot, (role, style, text) in enumerate(lines[self.view_start:self.view_start + view]):
+            y = 2 + slot
+            if role in ("you", "brain"):
+                attr = user_block if role == "you" else code_block if style == "code" else assist_block
+                self.put(y, gutter, " " * box_w, attr)
+                self.put(y, gutter + pad, text, attr | (curses.A_BOLD if style == "head" else 0))
+            elif role:
+                self.put(y, gutter + pad, text, bad if role == "error" else dim)
+        if not self.messages and not self.waiting:
+            tips = ["Ask Brain something."]
+            if self.folder:
+                tips.append("Brain can read this folder, and asks before it changes a file.")
+                tips.append("File names and the files it reads are sent to the hub.")
+            else:
+                tips.append("^P opens a folder so Brain can work on files.")
+            for index, tip in enumerate(tips):
+                self.put(3 + index, gutter + pad, tip, dim)
+        rule = rows - entry - 2
+        self.put(rule, 0, "-" * max(1, cols - 1), dim)
+        below = len(lines) - self.view_start - view
+        if below > 0:
+            self.put(rule, 3, f" {below} more lines below, End to jump ", dim)
+        typed, row, col = self.input_lines(cols)
+        first = max(0, min(row - entry + 1, len(typed) - entry)) if row >= entry else 0
+        for offset, line in enumerate(typed[first:first + entry]):
+            self.put(rule + 1 + offset, 0, ">" if first + offset == 0 else " ", dim)
+            self.put(rule + 1 + offset, 2, line, you_attr)
         if (self.tick // 2) % 8 < 5:
-            self.put(cursor_row, cursor_col, " ", attr | curses.A_REVERSE)
+            line = typed[row]
+            at = cell_cut(line, col)
+            self.put(rule + 1 + row - first, 2 + col, line[at:at + 1] or " ", you_attr | curses.A_REVERSE)
+        if self.message:
+            self.put(rows - 1, 2, self.message, title_attr)
+            return
+        if self.waiting:
+            foot = "esc stop"
+        elif self.messages and self.messages[-1]["role"] == "error" and not self.buffer:
+            foot = "enter try again    esc home    F1 help"
+        else:
+            foot = "enter send    ^J new line    PgUp PgDn scroll    ^N new    ^R threads    F1 help"
+            if cells(foot) > cols - 4:
+                foot = "enter send   ^J new line   F1 help"
+        self.put(rows - 1, 2, foot, dim)
+
+    def paint_help(self, rows: int, cols: int) -> None:
+        body = [
+            "enter   send              ^J      new line",
+            "up down scroll, or move in a long message",
+            "PgUp PgDn scroll          alt-up  last thing you sent",
+            "^A ^E   start, end        ^W ^U   erase word, line",
+            "^N      new thread        ^R      threads",
+            "^P      open folder       esc     stop, or home",
+            "^C      clear, then quit  ^Q      quit",
+            "",
+            "/open PATH  /close        give Brain a folder, or take it back",
+            "/copy                     copy the last reply",
+            "/retry                    ask the last question again",
+            "/login  /logout           sign in, sign out of this device",
+            "/new  /threads  /help  /quit",
+        ]
+        self.paint_takeover(rows, cols, "Help", body, "any key closes this", set(range(8, 13)))
+
+    def paint_ask(self, rows: int, cols: int) -> None:
+        ask = self.asking
+        gold = self.gold(max(0, self._gold_pairs - 1), bold=True)
+        lines = ask["lines"]
+        added = sum(line.startswith("+") for line in lines)
+        gone = sum(line.startswith("-") for line in lines)
+        self.put(0, 2, f"Brain wants to write {ask['path']}", gold)
+        self.put(1, 2, f"+{added}  -{gone}", self.hint())
+        view = max(1, rows - 5)
+        ask["at"] = max(0, min(ask["at"], len(lines) - view))
+        for slot, line in enumerate(lines[ask["at"]:ask["at"] + view]):
+            attr = self.hint() if line.startswith("@@") else curses.A_NORMAL
+            if line.startswith("+"):
+                attr = curses.color_pair(self._good_pair)
+            elif line.startswith("-"):
+                attr = curses.color_pair(self._bad_pair)
+            self.put(3 + slot, 2, clean(line), attr)
+        left = len(lines) - ask["at"] - view
+        more = f"    down for {left} more lines" if left > 0 else ""
+        self.put(rows - 1, 2, "y write it    n refuse    a allow the rest of this thread" + more, gold)
 
     def _post_auth(self, gen: int, event: tuple[str, str]) -> bool:
         if gen != self.auth_gen:
@@ -1406,37 +1737,21 @@ class Landing:
             self.auth_status = "Enter the client ID and the API key."
             return
         self.auth_running = True
-        self.auth_status = "Checking…"
+        self.auth_status = "Checking..."
         self.auth_gen += 1
-        threading.Thread(
-            target=self._key_worker,
-            args=(self.auth_gen, client_id, api_key),
-            daemon=True,
-        ).start()
+        self._auth_thread(lambda gen: key_sign_in(client_id, api_key))
 
-    def _key_worker(self, gen: int, client_id: str, api_key: str) -> None:
-        try:
-            status, body = exchange_api_key(client_id, api_key)
-        except Exception:
-            self._post_auth(gen, ("fail", "Account Centre did not answer. Press enter to try again."))
-            return
-        finally:
-            api_key = ""
-        if gen != self.auth_gen:
-            return
-        if status == 404:
-            self._post_auth(gen, ("fail", "Account Centre does not have this sign-in yet. Press enter to try again."))
-            return
-        key = body.get("key")
-        if status == 200 and isinstance(key, str) and DEVICE_KEY_BODY.fullmatch(key):
+    def _auth_thread(self, work) -> None:
+        gen = self.auth_gen
+
+        def run() -> None:
             try:
-                save_device(key, datetime.datetime.now(datetime.timezone.utc).isoformat())
-            except (OSError, ValueError):
-                self._post_auth(gen, ("fail", "The key could not be saved. Press enter to try again."))
-                return
-            self._post_auth(gen, ("ready", ""))
-            return
-        self._post_auth(gen, ("fail", _short_error(body, "That sign-in was not accepted.")))
+                wrong = work(gen)
+            except Exception:
+                wrong = "Account Centre did not answer."
+            self._post_auth(gen, ("fail", wrong) if wrong else ("ready", ""))
+
+        threading.Thread(target=run, daemon=True).start()
 
     def begin_device_auth(self) -> None:
         if self.mode not in ("auth", "signin", "key"):
@@ -1446,79 +1761,12 @@ class Landing:
             return
         self.auth_running = True
         self.auth_code = ""
-        self.auth_status = "Contacting Account Centre…"
+        self.auth_status = "Contacting Account Centre..."
         self.auth_gen += 1
-        threading.Thread(target=self._auth_worker, args=(self.auth_gen,), daemon=True).start()
-
-    def _auth_worker(self, gen: int) -> None:
-        try:
-            self._auth_attempt(gen)
-        except Exception:
-            self._post_auth(gen, ("fail", "Account Centre did not answer. Press enter to try again."))
-
-    def _auth_attempt(self, gen: int) -> None:
-        deadline = time.monotonic() + CODE_WAIT.total_seconds()
-        secret = ""
-        body: dict = {}
-        status = 0
-        for _ in range(3):
-            if gen != self.auth_gen:
-                return
-            secret = new_device_secret()
-            status, body = register_device_code(secret)
-            if status == 200:
-                break
-            if status == 404:
-                self._post_auth(gen, ("fail", "Account Centre does not have this sign-in yet. Press enter to try again."))
-                return
-            if status != 409:
-                self._post_auth(gen, ("fail", _short_error(body, "Account Centre did not issue a code. Press enter to try again.")))
-                return
-        code = body.get("userCode") if status == 200 else ""
-        if gen != self.auth_gen or not isinstance(code, str) or len(code) != 8 or not code.isdigit():
-            self._post_auth(gen, ("fail", "Account Centre did not issue a code. Press enter to try again."))
-            return
-        self._post_auth(gen, ("code", format_user_code(code)))
-        self._post_auth(gen, ("status", "Enter this code in Account Centre. It lasts 10 minutes."))
-        while time.monotonic() < deadline:
-            if gen != self.auth_gen:
-                return
-            status, body = poll_device_code(secret)
-            if gen != self.auth_gen:
-                return
-            state = body.get("status")
-            if status == 200 and state == "approved":
-                key = body.get("key")
-                if not isinstance(key, str) or DEVICE_KEY_BODY.fullmatch(key) is None:
-                    self._post_auth(gen, ("fail", "The sign-in did not return a device key. Press enter to try again."))
-                    return
-                try:
-                    save_device(key, datetime.datetime.now(datetime.timezone.utc).isoformat())
-                except (OSError, ValueError):
-                    self._post_auth(gen, ("fail", "The key could not be saved. Press enter to try again."))
-                    return
-                self._post_auth(gen, ("ready", ""))
-                return
-            if status == 200 and state == "used":
-                self._post_auth(gen, ("fail", "That sign-in already finished. Press enter to try again."))
-                return
-            if status == 200 and state == "expired":
-                self._post_auth(gen, ("fail", "That code expired. Press enter to try again."))
-                return
-            if status == 503:
-                self._post_auth(gen, ("fail", _short_error(body, "CLI sign-in is not available yet.")))
-                return
-            interval = body.get("interval")
-            if not isinstance(interval, int):
-                interval = 2
-            remaining = 0.0
-            while remaining < max(1, min(interval, 10)):
-                if gen != self.auth_gen:
-                    return
-                time.sleep(0.2)
-                remaining += 0.2
-        if gen == self.auth_gen:
-            self._post_auth(gen, ("fail", "That code expired. Press enter to try again."))
+        self._auth_thread(lambda gen: code_sign_in(
+            lambda code: self._post_auth(gen, ("code", code)),
+            lambda: gen == self.auth_gen,
+        ))
 
     def cancel_auth(self) -> None:
         self.auth_gen += 1
@@ -1528,7 +1776,7 @@ class Landing:
         self.auth_code = ""
         self.mode = self.auth_from if self.auth_from in ("home", "chat", "threads", "projects") else "home"
         if intent and intent[0] == "send" and intent[1]:
-            self.buffer = intent[1]
+            self.set_buffer(intent[1])
             self.mode = "chat"
 
     def finish_auth(self) -> None:
@@ -1548,12 +1796,11 @@ class Landing:
             return
         if kind == "send" and payload:
             self.mode = "chat"
-            self._append("you", payload)
-            self._begin_reply()
+            self.send(payload)
             return
         if kind == "back":
             self.mode = "chat"
-            if self.messages and self.messages[-1].get("role") == "you" and not self.waiting:
+            if latest_text(self.messages) and not self.waiting:
                 self._begin_reply()
             return
         self.mode = "home"
@@ -1565,8 +1812,7 @@ class Landing:
         for kind, text in events:
             if kind == "code":
                 self.auth_code = text
-            elif kind == "status":
-                self.auth_status = text
+                self.auth_status = "Waiting for you to approve it. The code lasts 10 minutes."
             elif kind == "fail":
                 self.auth_running = False
                 self.auth_status = text
@@ -1589,14 +1835,15 @@ class Landing:
     def paint_auth(self, rows: int, cols: int) -> None:
         body = [
             "",
-            "Account Centre → Secrets → OAuth",
+            "Enter this code in Account Centre, under Secrets, then OAuth:",
             auth_page_url(),
             "",
-            self.auth_code or "···· ····",
+            "    " + (self.auth_code or "---- ----"),
             "",
             self.auth_status,
         ]
-        self.paint_takeover(rows, cols, "8-digit code", body, "esc back    enter tries again", {4})
+        foot = "esc back" if self.auth_running else "enter new code    esc back"
+        self.paint_takeover(rows, cols, "Sign in with a code", body, foot, {4})
 
     def paint_signin(self, rows: int, cols: int) -> None:
         code = "> 8-digit code" if self.sign_choice == 0 else "  8-digit code"
@@ -1608,11 +1855,11 @@ class Landing:
             code,
             key,
         ]
-        self.paint_takeover(rows, cols, "Sign in", body, "up down    enter    esc home")
+        self.paint_takeover(rows, cols, "Sign in", body, "up down choose    enter    esc back")
 
     def paint_key_form(self, rows: int, cols: int) -> None:
         client = self.client_id or ""
-        secret = "•" * min(len(self.api_key), 24)
+        secret = "*" * min(len(self.api_key), 24)
         body = [
             "",
             "Client ID",
@@ -1623,7 +1870,7 @@ class Landing:
             "",
             self.auth_status,
         ]
-        self.paint_takeover(rows, cols, "API key and client ID", body, "up down    enter    esc back")
+        self.paint_takeover(rows, cols, "API key and client ID", body, "up down field    enter    esc back")
 
     def on_auth_key(self, key: int | str) -> bool:
         if key == 27:
@@ -1650,7 +1897,14 @@ class Landing:
                 self.open_key_form()
         return True
 
-    def on_key_form(self, key: int | str) -> bool:
+    def on_key_form(self, key) -> bool:
+        if isinstance(key, tuple) and key[0] == "paste" and not self.auth_running:
+            text = "".join(key[1].split())
+            if self.key_field == 0:
+                self.client_id = (self.client_id + text)[:64]
+            else:
+                self.api_key = (self.api_key + text)[:120]
+            return True
         if key == 27:
             self.back_to_methods()
             return True
@@ -1687,6 +1941,14 @@ class Landing:
             self.put(0, 0, "Window is too small", self.pair(0, bold=True))
             self.scr.refresh()
             return
+        if self.asking and self.mode == "chat":
+            self.paint_ask(rows, cols)
+            self.scr.refresh()
+            return
+        if self.mode == "help":
+            self.paint_help(rows, cols)
+            self.scr.refresh()
+            return
         if self.mode == "auth":
             self.paint_auth(rows, cols)
             self.scr.refresh()
@@ -1703,14 +1965,17 @@ class Landing:
             self.paint_chat(rows, cols)
             self.scr.refresh()
             return
-        self.paint_rain(rows, cols)
-        self.paint_art(rows, cols)
+        if self.art:
+            self.paint_rain(rows, cols)
+            self.paint_art(rows, cols)
         if self.mode == "home":
-            self.paint_home_chrome(rows, cols)
+            if self.art:
+                self.paint_badge(rows, cols)
+            else:
+                self.put(1, 2, "   ".join(BADGE[:2]), self.gold(max(0, self._gold_pairs - 1), bold=True))
         else:
             self.paint_overlay(rows, cols)
-            self.paint_home_chrome(rows, cols)
-        self.paint_badge(rows, cols)
+        self.paint_home_chrome(rows, cols)
         self.scr.refresh()
 
     def open_list(self, mode: str) -> None:
@@ -1726,10 +1991,13 @@ class Landing:
 
     def go_home(self) -> None:
         self.mode = "home"
-        self.buffer = ""
         self.filter = ""
         self.message = ""
         self.list_from = "home"
+
+    def set_buffer(self, text: str) -> None:
+        self.buffer = text
+        self.cursor = len(text)
 
     def start_chat(self, first: str | None = None) -> None:
         if not self.device_ready:
@@ -1738,7 +2006,8 @@ class Landing:
             return
         self._cancel_reply()
         self.mode = "chat"
-        self.buffer = ""
+        self.in_chat = True
+        self.set_buffer("")
         self.filter = ""
         self.message = ""
         self.messages = []
@@ -1746,16 +2015,46 @@ class Landing:
         self.view_start = 0
         self.chat_title = "New thread"
         self.log_path = None
+        self.allow_all = False
         self._wrap_key = None
         self.list_from = "home"
         if first:
-            self._append("you", first)
-            self._begin_reply()
+            self.send(first)
+
+    def send(self, text: str) -> bool:
+        limit = message_room(self.folder)
+        if len(text) > limit:
+            self.message = f"Too long: {len(text):,} characters. Brain takes {limit:,} at a time."
+            self.set_buffer(text)
+            return False
+        self.set_buffer("")
+        self.sent.append(text)
+        self.sent_at = len(self.sent)
+        self._append("you", text)
+        self._begin_reply()
+        return True
+
+    def open_folder(self, raw: str) -> None:
+        path = Path(raw).expanduser()
+        path = (path if path.is_absolute() else Path.cwd() / path).resolve()
+        if not path.is_dir():
+            self.message = f"No folder {raw}"
+            return
+        self._cancel_reply()
+        self.folder = path
+        self.allow_all = False
+        if not self.in_chat:
+            self.start_chat()
+            return
+        self.mode = "chat"
+        self.messages.append({"role": "step", "text": f"opened {tilde(path)}"})
 
     def open_saved(self, item: dict) -> None:
         self._cancel_reply()
         self.mode = "chat"
-        self.buffer = ""
+        self.in_chat = True
+        self.allow_all = False
+        self.set_buffer("")
         self.filter = ""
         self.message = ""
         self.follow = True
@@ -1772,99 +2071,166 @@ class Landing:
         self._wrap_key = None
         if role == "you" and self.chat_title == "New thread":
             self.chat_title = text.splitlines()[0][:80]
+        if role not in ("you", "brain"):
+            return  # Errors and steps are shown, not saved or sent back to Brain.
         try:
-            folder = log_dir()
-            fresh = self.log_path is None
-            if fresh:
-                stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-                path = folder / f"{stamp}.jsonl"
-                extra = 2
-                while path.exists():
-                    path = folder / f"{stamp}-{extra}.jsonl"
-                    extra += 1
-                self.log_path = path
-            line = ""
-            if fresh:
-                seed = seed_text()
-                if seed:
-                    line += json.dumps({"role": "seed", "text": seed}, ensure_ascii=False) + "\n"
-            line += json.dumps({"role": role, "text": text}, ensure_ascii=False) + "\n"
-            fd = os.open(self.log_path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-            with os.fdopen(fd, "a", encoding="utf-8") as handle:
-                handle.write(line)
+            if self.log_path is None:
+                self.log_path = new_log_path()
+            append_log(self.log_path, role, text)
         except OSError:
-            self.message = "could not write the log"
+            self.message = "This thread could not be saved."
 
     def _cancel_reply(self) -> None:
         self.reply_gen += 1
         self.waiting = False
-        with self._proc_lock:
-            proc = self._reply_proc
-            self._reply_proc = None
-        if proc is not None and proc.poll() is None:
-            proc.kill()
+        self._answer(False)
         with self._reply_lock:
-            self._reply_box = None
+            self._reply_box = []
 
-    def _register_reply(self, gen: int, proc: subprocess.Popen[bytes]) -> bool:
-        with self._proc_lock:
-            if gen != self.reply_gen:
-                return False
-            self._reply_proc = proc
-        return True
+    def stop_reply(self) -> None:
+        self._cancel_reply()
+        self._append("error", "Stopped.")
 
     def _begin_reply(self) -> None:
         self.reply_gen += 1
         gen = self.reply_gen
         self.waiting = True
+        self.wait_from = time.monotonic()
         self._wrap_key = None
         snapshot = [dict(msg) for msg in self.messages]
-        threading.Thread(
-            target=self._reply_worker,
-            args=(gen, snapshot),
-            daemon=True,
-        ).start()
+        threading.Thread(target=self._reply_worker, args=(gen, snapshot, self.folder), daemon=True).start()
 
-    def _reply_worker(self, gen: int, messages: list[dict]) -> None:
-        gate = touch_device()
-        if gate:
-            text, err = "", gate
-        else:
-            text, err = ask_density(messages, running=lambda: gen == self.reply_gen)
-        with self._proc_lock:
+    def _post_reply(self, gen: int, kind: str, text: str) -> None:
+        with self._reply_lock:
             if gen == self.reply_gen:
-                self._reply_proc = None
+                self._reply_box.append((gen, kind, text))
+
+    def _reply_worker(self, gen: int, messages: list[dict], folder: Path | None) -> None:
+        try:
+            if touch_device():
+                raise SignInNeeded("Not signed in.")
+            text = ask_density(
+                messages,
+                folder,
+                running=lambda: gen == self.reply_gen,
+                approve=lambda path, lines: self._approve(gen, path, lines),
+                on_step=lambda text: self._post_reply(gen, "step", text),
+            )
+            self._post_reply(gen, "brain", text)
+        except SignInNeeded:
+            self._post_reply(gen, "signin", "")
+        except BrainError as exc:
+            self._post_reply(gen, "error", str(exc))
+        except Exception as exc:
+            self._post_reply(gen, "error", f"Something broke in the client: {type(exc).__name__}.")
+
+    def _approve(self, gen: int, path: str, lines: list[str]) -> bool:
+        """Runs in the reply thread. Waits for y or n on the screen."""
+        if self.allow_all:
+            return True
+        ask = {"path": clean(path), "lines": lines or ["(no change)"], "at": 0, "yes": False, "done": threading.Event()}
         with self._reply_lock:
             if gen != self.reply_gen:
-                return
-            self._reply_box = (text, err)
+                return False
+            self.asking = ask
+        ask["done"].wait()
+        return ask["yes"] and gen == self.reply_gen
+
+    def _answer(self, yes: bool) -> None:
+        with self._reply_lock:
+            ask, self.asking = self.asking, None
+        if ask:
+            ask["yes"] = yes
+            ask["done"].set()
 
     def _take_reply(self) -> None:
         with self._reply_lock:
-            box = self._reply_box
-            self._reply_box = None
-        if box is None:
+            box, self._reply_box = self._reply_box, []
+        for gen, kind, text in box:
+            if gen != self.reply_gen:
+                continue
+            if kind == "step":
+                self._append("step", text)
+                continue
+            self.waiting = False
+            self._wrap_key = None
+            if kind == "signin":
+                self.device_ready = False
+                self.auth_intent = ("back", None)
+                self.begin_device_auth()
+            elif text:
+                self._append(kind, text)
+
+    def retry(self) -> None:
+        if self.waiting:
             return
-        self.waiting = False
-        self._wrap_key = None
-        text, err = box
-        if text:
-            self._append("brain", text)
-            if self.message == "thinking":
-                self.message = ""
-        elif err == "sign in again":
-            self.device_ready = False
-            self.message = "This device needs a new sign-in."
+        if not latest_text(self.messages):
+            self.message = "Nothing to ask again."
+        elif not self.device_ready:
             self.auth_intent = ("back", None)
-            self.begin_device_auth()
-        elif err:
-            self._append("brain", err)
-            self.message = ""
+            self.open_signin()
+        else:
+            self._begin_reply()
+
+    def copy_reply(self) -> None:
+        text = next((m["text"] for m in reversed(self.messages) if m["role"] == "brain"), "")
+        if not text:
+            self.message = "No reply to copy yet."
+            return
+        sys.stdout.write("\033]52;c;" + base64.b64encode(text.encode()).decode() + "\a")
+        sys.stdout.flush()
+        self.message = "Copied, if this terminal allows it."
+
+    def sign_out(self) -> None:
+        self._cancel_reply()
+        clear_device()
+        self.device_ready = False
+        self.home_focus = "signin"
+        self.go_home()
+        self.message = "Signed out on this device."
+
+    def slash(self, text: str) -> bool:
+        """Run a / command. False means it was not one."""
+        found = re.fullmatch(r"/([a-z]+)(?:\s+(.*))?", text)
+        if not found:
+            return False
+        name, arg = found.group(1), (found.group(2) or "").strip()
+        self.set_buffer("")
+        self.message = ""
+        if name == "new":
+            self.start_chat()
+        elif name == "threads":
+            self.open_list("threads")
+        elif name == "open":
+            self.open_folder(arg) if arg else self.open_list("projects")
+        elif name == "close":
+            self.folder = None
+            self.message = "Folder closed."
+        elif name == "copy":
+            self.copy_reply()
+        elif name == "retry":
+            self.retry()
+        elif name == "login":
+            self.open_signin()
+        elif name == "logout":
+            self.sign_out()
+        elif name == "help":
+            self.open_help()
+        elif name in ("quit", "exit"):
+            self.quitting = True
+        else:
+            self.set_buffer(text)
+            self.message = f"No command /{name}. F1 lists them."
+        return True
+
+    def open_help(self) -> None:
+        self.help_from = self.mode
+        self.mode = "help"
 
     def scroll_lines(self, delta: int) -> None:
         rows, cols = self.size()
         _gutter, _pad, text_w, _box = self.chat_box(cols)
-        view = max(1, rows - 4)
+        view = self.chat_view(rows, cols)[0]
         total = len(self.canvas_lines(text_w))
         top = max(0, total - view)
         if self.follow:
@@ -1874,45 +2240,132 @@ class Landing:
         if self.view_start >= top:
             self.follow = True
 
-    def launch(self, cwd: str, resume: str | None = None, prompt: str | None = None) -> None:
+    def launch(self, cwd: str) -> None:
+        """Only with [projects] open = "grok" in config.toml."""
         grok = shutil.which("grok")
         if not grok:
             self.message = "grok is not on PATH"
             return
-        cmd = [grok]
-        if cwd:
-            cmd += ["--cwd", cwd]
-        if resume:
-            cmd += ["-r", resume]
-        elif prompt:
-            cmd += ["--", prompt]
         curses.endwin()
-        os.chdir(cwd or str(HOME))
-        os.execvp(grok, cmd)
+        os.chdir(cwd)
+        os.execvp(grok, [grok, "--cwd", cwd])
 
     def choose(self) -> None:
         items = self.visible_items()
         if not items:
             return
         item = items[self.selected]
-        if item.get("kind") == "up":
-            self.go_home()
-            return
         if self.mode == "threads":
             self.open_saved(item)
-            return
-        self.launch(item["cwd"])
+        elif config_value("projects", "open") == "grok":
+            self.launch(item["cwd"])
+        else:
+            self.open_folder(item["cwd"])
+
+    def insert(self, text: str) -> None:
+        self.buffer = self.buffer[:self.cursor] + text + self.buffer[self.cursor:]
+        self.cursor += len(text)
+
+    def edit_key(self, key) -> bool:
+        """Line editing, the same on the home screen and in a chat."""
+        text, at = self.buffer, self.cursor
+        start = text.rfind("\n", 0, at) + 1
+        end = text.find("\n", at)
+        end = len(text) if end < 0 else end
+        if isinstance(key, tuple) and key[0] == "paste":
+            self.insert(key[1])
+        elif key in (("alt", 10), ("alt", 13)) or (key == 10 and os.name != "nt"):
+            self.insert("\n")
+        elif key in (curses.KEY_BACKSPACE, 127, 8):
+            self.buffer, self.cursor = text[:max(0, at - 1)] + text[at:], max(0, at - 1)
+        elif key == curses.KEY_DC or (key == 4 and text):
+            self.buffer = text[:at] + text[at + 1:]
+        elif key in (curses.KEY_LEFT, 2):
+            self.cursor = max(0, at - 1)
+        elif key in (curses.KEY_RIGHT, 6):
+            self.cursor = min(len(text), at + 1)
+        elif key == 1 or (key == curses.KEY_HOME and text):
+            self.cursor = start
+        elif key == 5 or (key == curses.KEY_END and text):
+            self.cursor = end
+        elif key == 11:
+            self.buffer = text[:at] + text[end:]
+        elif key == 21:
+            self.buffer, self.cursor = text[:start] + text[at:], start
+        elif key in (23, ("alt", 127), ("alt", 8)):
+            cut = len(re.sub(r"\S*\s*$", "", text[:at]))
+            self.buffer, self.cursor = text[:cut] + text[at:], cut
+        elif key in (("alt", curses.KEY_UP), ("alt", curses.KEY_DOWN)):
+            step = -1 if key[1] == curses.KEY_UP else 1
+            self.sent_at = max(0, min(len(self.sent), self.sent_at + step))
+            self.set_buffer(self.sent[self.sent_at] if self.sent_at < len(self.sent) else "")
+        elif key in (curses.KEY_UP, curses.KEY_DOWN) and "\n" in text:
+            if key == curses.KEY_UP:
+                if start:
+                    above = text.rfind("\n", 0, start - 1) + 1
+                    self.cursor = min(above + at - start, start - 1)
+            elif end < len(text):
+                stop = text.find("\n", end + 1)
+                self.cursor = min(end + 1 + at - start, len(text) if stop < 0 else stop)
+        elif isinstance(key, str) and key.isprintable():
+            self.insert(key)
+        else:
+            return False
+        self.message = ""
+        return True
+
+    def on_break(self) -> bool:
+        """^C stops a reply, then clears the line, then quits."""
+        if self.mode in ("auth", "signin", "key"):
+            self.auth_intent = None
+            self.cancel_auth()
+        elif self.waiting:
+            self.stop_reply()
+        elif self.buffer:
+            self.set_buffer("")
+        elif self.message.startswith("^C"):
+            return False
+        else:
+            self.message = "^C again to quit."
+        return True
+
+    def on_ask_key(self, key) -> bool:
+        if key in ("y", "Y"):
+            self._answer(True)
+        elif key in ("a", "A"):
+            self.allow_all = True
+            self._answer(True)
+        elif key in ("n", "N"):
+            self._answer(False)
+        elif key == 27:
+            self.stop_reply()
+        else:
+            page = max(1, self.size()[0] - 6)
+            self.asking["at"] += {
+                curses.KEY_UP: -1, curses.KEY_DOWN: 1, curses.KEY_PPAGE: -page, curses.KEY_NPAGE: page,
+            }.get(key, 0)
+        return True
 
     def on_key(self, key: int | str) -> bool:
         key = key_code(key)
-        if key in (3, 17):  # ^C ^Q
+        if key == 17:  # ^Q
             return False
+        if key == 3:
+            return self.on_break()
+        if self.mode == "help":
+            self.mode = self.help_from
+            return True
+        if self.asking and self.mode == "chat":
+            return self.on_ask_key(key)
         if self.mode == "auth":
             return self.on_auth_key(key)
         if self.mode == "signin":
             return self.on_signin_key(key)
         if self.mode == "key":
             return self.on_key_form(key)
+        if key == curses.KEY_F1:
+            self.open_help()
+            return True
         if self.mode == "chat":
             return self.on_chat_key(key)
         if self.mode != "home":
@@ -1926,15 +2379,18 @@ class Landing:
         if key in (16, curses.KEY_F4):  # ^P
             self.open_list("projects")
             return True
-        if not self.device_ready and key in (9, curses.KEY_LEFT, curses.KEY_RIGHT):
-            self.home_focus = "type" if self.home_focus == "signin" else "signin"
-            return True
-        if key in (curses.KEY_BACKSPACE, 127, 8):
-            self.home_focus = "type"
-            self.buffer = self.buffer[:-1]
+        if key == 27 and self.in_chat:
+            self.mode = "chat"
             self.message = ""
             return True
-        if key in (10, 13, curses.KEY_ENTER):
+        if key == 4 and not self.buffer:
+            return False
+        if not self.device_ready and (key == 9 or (not self.buffer and key in (curses.KEY_LEFT, curses.KEY_RIGHT))):
+            self.home_focus = "type" if self.home_focus == "signin" else "signin"
+            return True
+        if key in (13, curses.KEY_ENTER) or (key == 10 and os.name == "nt"):
+            if self.slash(self.buffer.strip()):
+                return True
             if not self.device_ready and self.home_focus == "signin":
                 text = self.buffer.strip()
                 self.auth_intent = ("start", text) if text else None
@@ -1944,11 +2400,8 @@ class Landing:
             if text:
                 self.start_chat(text)
             return True
-        if isinstance(key, str) and key.isprintable():
-            if not self.device_ready:
-                self.home_focus = "type"
-            self.buffer += key
-            self.message = ""
+        if self.edit_key(key):
+            self.home_focus = "type"
         return True
 
     def on_chat_key(self, key: int | str) -> bool:
@@ -1962,7 +2415,31 @@ class Landing:
             self.open_list("projects")
             return True
         if key == 27:
-            self.go_home()
+            if self.waiting:
+                self.stop_reply()
+            else:
+                self.go_home()
+            return True
+        if key == 4 and not self.buffer:
+            return False
+        if key in (13, curses.KEY_ENTER) or (key == 10 and os.name == "nt"):
+            text = self.buffer.strip()
+            if self.slash(text):
+                return True
+            if self.waiting:
+                if text:
+                    self.message = "Brain is still answering. esc stops it."
+            elif not text:
+                if self.messages and self.messages[-1]["role"] == "error":
+                    self.retry()
+            elif not self.device_ready:
+                self.auth_intent = ("send", text)
+                self.open_signin()
+            else:
+                self.send(text)
+            return True
+        if key in (curses.KEY_UP, curses.KEY_DOWN) and "\n" in self.buffer:
+            self.edit_key(key)
             return True
         if key == curses.KEY_UP:
             self.scroll_lines(-1)
@@ -1971,38 +2448,17 @@ class Landing:
             self.scroll_lines(1)
             return True
         if key in (curses.KEY_PPAGE, curses.KEY_NPAGE):
-            rows, _cols = self.size()
-            step = max(1, rows - 5)
+            step = max(1, self.chat_view(*self.size())[0] - 1)
             self.scroll_lines(-step if key == curses.KEY_PPAGE else step)
             return True
-        if key == curses.KEY_HOME:
+        if key == curses.KEY_HOME and not self.buffer:
             self.follow = False
             self.view_start = 0
             return True
-        if key == curses.KEY_END:
+        if key == curses.KEY_END and not self.buffer:
             self.follow = True
             return True
-        if key in (curses.KEY_BACKSPACE, 127, 8):
-            self.buffer = self.buffer[:-1]
-            self.message = ""
-            return True
-        if key in (10, 13, curses.KEY_ENTER):
-            if self.waiting:
-                return True
-            text = self.buffer.strip()
-            self.buffer = ""
-            if not text:
-                return True
-            if not self.device_ready:
-                self.auth_intent = ("send", text)
-                self.open_signin()
-                return True
-            self._append("you", text)
-            self._begin_reply()
-            return True
-        if isinstance(key, str) and key.isprintable():
-            self.buffer += key
-            self.message = ""
+        self.edit_key(key)
         return True
 
     def on_list_key(self, key: int | str) -> bool:
@@ -2033,6 +2489,10 @@ class Landing:
             if items:
                 self.selected = (self.selected + 1) % len(items)
             return True
+        jumps = {curses.KEY_PPAGE: -10, curses.KEY_NPAGE: 10, curses.KEY_HOME: -9999, curses.KEY_END: 9999}
+        if key in jumps:
+            self.selected = max(0, min(len(items) - 1, self.selected + jumps[key]))
+            return True
         if key in (10, 13, curses.KEY_ENTER):
             self.choose()
             return True
@@ -2045,32 +2505,408 @@ class Landing:
             self.selected = 0
         return True
 
+    def next_char(self, wait: int):
+        self.scr.timeout(wait)
+        try:
+            return self.scr.get_wch()
+        except curses.error:
+            return None
+
+    def read_key(self, wait: int):
+        """One key. A paste is ("paste", text), Alt with a key is ("alt", key)."""
+        key = self.next_char(wait)
+        if key in ("\r", "\n") and os.name == "nt":
+            more = self.next_char(0)  # A pasted line break has more right behind it.
+            if more is not None:
+                curses.unget_wch(more)
+                return ("alt", 13)
+        if key != "\x1b":
+            return key
+        rest = self.next_char(25)
+        if rest is None:
+            return key
+        if rest not in ("[", "O"):
+            return ("alt", key_code(rest))
+        seq = ""
+        while len(seq) < 16:
+            ch = self.next_char(25)
+            if not isinstance(ch, str):
+                break
+            seq += ch
+            if "@" <= ch <= "~":
+                break
+        if seq in ("1;3A", "1;3B"):
+            return ("alt", curses.KEY_UP if seq[-1] == "A" else curses.KEY_DOWN)
+        if seq != "200~":  # Arrows from a terminal whose TERM names other codes.
+            return {
+                "A": curses.KEY_UP, "B": curses.KEY_DOWN, "C": curses.KEY_RIGHT, "D": curses.KEY_LEFT,
+                "H": curses.KEY_HOME, "F": curses.KEY_END, "1~": curses.KEY_HOME, "4~": curses.KEY_END,
+                "3~": curses.KEY_DC, "5~": curses.KEY_PPAGE, "6~": curses.KEY_NPAGE, "P": curses.KEY_F1,
+            }.get(seq, ("seq", seq))
+        text = ""
+        while not text.endswith("\x1b[201~"):
+            ch = self.next_char(1000)
+            if ch is None:
+                break
+            if isinstance(ch, str):
+                text += ch
+        return ("paste", clean(text.removesuffix("\x1b[201~")))
+
     def run(self) -> None:
         self.setup()
-        while True:
-            self._take_auth()
-            self._take_reply()
-            self.draw()
-            self.tick += 1
-            try:
-                key = self.scr.get_wch()
-            except curses.error:
-                continue
-            except KeyboardInterrupt:
-                return
-            if not self.on_key(key):
-                return
+        try:
+            while not self.quitting:
+                try:
+                    self._take_auth()
+                    self._take_reply()
+                    self.draw()
+                    self.tick += 1
+                    key = self.read_key(FRAME_MS)
+                    while key is not None and not self.quitting:
+                        name = curses.keyname(key) if isinstance(key, int) else b""
+                        if name in (b"kUP3", b"kDN3"):
+                            key = ("alt", curses.KEY_UP if name == b"kUP3" else curses.KEY_DOWN)
+                        if not self.on_key(key):
+                            return
+                        key = self.read_key(0)
+                except KeyboardInterrupt:
+                    if not self.on_break():
+                        return
+        finally:
+            self._cancel_reply()
+            if os.name != "nt":
+                sys.stdout.write("\033[?2004l")
+                sys.stdout.flush()
 
 
 def preview() -> None:
-    for line in word_rows():
+    for line in [*word_rows(), "", *brain_lines()]:
         print(line)
-    print()
-    for line in brain_lines():
-        print(line)
-    print()
-    print("^N  new thread     ^R  old thread     ^P  open project")
-    print("type, then enter")
+
+
+def complain(text: str) -> None:
+    print("brain: " + text, file=sys.stderr)
+
+
+def find_thread(name: str) -> dict | None:
+    """A thread by its id, the start of its id, or "last"."""
+    rows = thread_rows(limit=100_000)
+    if name == "last":
+        return rows[0] if rows else None
+    exact = [row for row in rows if row["id"] == name]
+    close = exact or [row for row in rows if row["id"].startswith(name)]
+    return close[0] if len(close) == 1 else None
+
+
+def pick_folder(raw: str | None) -> Path | None:
+    if raw is None:
+        return None
+    path = Path(raw).expanduser()
+    if not path.is_dir():
+        raise BadUsage(f"no folder {raw}")
+    return path.resolve()
+
+
+class Spinner:
+    """Seconds on stderr while Brain thinks. Silent when stderr is not a terminal."""
+
+    def __init__(self) -> None:
+        self.on = sys.stderr.isatty()
+        self.paused = False
+        self.done = threading.Event()
+
+    def __enter__(self) -> Spinner:
+        if self.on:
+            threading.Thread(target=self._spin, daemon=True).start()
+        return self
+
+    def __exit__(self, *_exc) -> None:
+        self.done.set()
+        self.wipe()
+
+    def wipe(self) -> None:
+        if self.on:
+            sys.stderr.write("\r\033[K")
+            sys.stderr.flush()
+
+    def _spin(self) -> None:
+        start = time.monotonic()
+        while not self.done.wait(0.5):
+            if not self.paused:
+                sys.stderr.write(f"\rthinking {int(time.monotonic() - start)}s")
+                sys.stderr.flush()
+
+    def note(self, text: str) -> None:
+        self.wipe()
+        if self.on:
+            print("- " + text, file=sys.stderr)
+
+
+def read_pipe(patience: float | None) -> str:
+    """All piped input. With patience, gives up if nothing at all arrives in time."""
+    chunks: list[bytes] = []
+    moved = threading.Event()
+
+    def pull() -> None:
+        try:
+            while data := os.read(0, 65536):
+                chunks.append(data)
+                moved.set()
+        except OSError:
+            pass
+        moved.set()
+
+    reader = threading.Thread(target=pull, daemon=True)
+    reader.start()
+    if not moved.wait(patience):
+        complain(f"nothing came through the pipe in {patience:.0f}s, asking without it")
+        return ""
+    reader.join()
+    return b"".join(chunks).decode("utf-8", errors="replace")
+
+
+def cmd_ask(args) -> int:
+    folder = pick_folder(args.folder)
+    text = " ".join(args.prompt).strip()
+    if not sys.stdin.isatty():
+        piped = clean(read_pipe(3 if text else None)).strip()
+        text = "\n\n".join(part for part in (text, piped) if part)
+    if not text:
+        complain('nothing to ask. Try: brain ask "your question"')
+        return USAGE
+    limit = message_room(folder)
+    if len(text) > limit:
+        complain(f"too long: {len(text):,} characters. Brain takes {limit:,} at a time.")
+        return USAGE
+    messages: list[dict] = []
+    path = None
+    if args.resume or args.thread:
+        row = find_thread(args.thread or "last")
+        if row is None:
+            complain(f"no single thread matches {args.thread}" if args.thread else "no thread to continue")
+            return USAGE
+        path = Path(row["path"])
+        messages = load_density(path)
+    if touch_device():
+        raise SignInNeeded("Not signed in.")
+    messages.append({"role": "you", "text": text})
+    steps: list[str] = []
+    with Spinner() as spin:
+        def approve(name: str, lines: list[str]) -> bool:
+            if args.write:
+                return True
+            if not (sys.stdin.isatty() and sys.stderr.isatty()):
+                complain(f"{clean(name)} not changed. Add --write to allow changes")
+                return False
+            spin.paused = True
+            spin.wipe()
+            print("\n".join(clean(line) for line in lines), file=sys.stderr)
+            print(f"Write {clean(name)}? [y/N] ", end="", file=sys.stderr, flush=True)
+            yes = sys.stdin.readline().strip().lower() in ("y", "yes")
+            spin.paused = False
+            return yes
+
+        def step(line: str) -> None:
+            steps.append(line)
+            spin.note(line)
+
+        reply = ask_density(messages, folder, approve=approve, on_step=step)
+    if not args.no_save:
+        try:
+            path = path or new_log_path()
+            append_log(path, "you", text)
+            append_log(path, "brain", reply)
+        except OSError:
+            complain("this thread could not be saved")
+    if args.json:
+        print(json.dumps({"thread": path.stem if path else None, "text": reply, "steps": steps}, ensure_ascii=False))
+    else:
+        print(reply)
+    return OK
+
+
+def cmd_login(args) -> int:
+    if not args.force and read_device() and not touch_device():
+        print("Already signed in.")
+        return OK
+    if args.api_key:
+        if sys.stdin.isatty():
+            import getpass
+
+            key = getpass.getpass("API key: ")
+        else:
+            key = sys.stdin.readline()
+        wrong = key_sign_in(CLI_CLIENT_ID, key.strip()) if key.strip() else "No API key given."
+    else:
+        def show(code: str) -> None:
+            print(f"Open  {auth_page_url()}")
+            print("Go to Secrets, then OAuth, and enter this code:")
+            print(f"\n    {code}\n")
+            print("Waiting for you to approve it. The code lasts 10 minutes. ^C stops.", flush=True)
+
+        wrong = code_sign_in(show)
+    if wrong:
+        complain(wrong)
+        return FAILED
+    print("Signed in.")
+    return OK
+
+
+def cmd_logout(_args) -> int:
+    had = device_path().exists()
+    clear_device()
+    if device_path().exists():
+        complain(f"could not remove {device_path()}")
+        return FAILED
+    print("Signed out. The key is gone from this device." if had else "Not signed in.")
+    return OK
+
+
+def cmd_status(args) -> int:
+    record = read_device()
+    code = 0
+    if record and not device_idle(record["lastUsedAt"]):
+        code, _body = account_request(
+            "/api/cli/device/use", headers={"Authorization": "Bearer " + record["key"]}
+        )
+        state = {200: "signed in", 401: "sign-in expired", 403: "sign-in expired", 0: "cannot reach Account Centre"}.get(
+            code, f"Account Centre error {code}"
+        )
+    else:
+        state = "not signed in"
+    info = {
+        "version": VERSION,
+        "state": state,
+        "account": account_origin(),
+        "hub": load_mcp_url(),
+        "home": str(app_home()),
+        "threads": len(thread_rows(limit=100_000)),
+    }
+    if args.json:
+        print(json.dumps(info))
+    else:
+        for name, value in info.items():
+            print(f"{name:8}  {value}")
+    if state == "signed in":
+        return OK
+    return SIGNED_OUT if state in ("not signed in", "sign-in expired") else FAILED
+
+
+def cmd_threads(args) -> int:
+    rows = thread_rows(limit=args.limit)
+    if args.json:
+        print(json.dumps([{k: row[k] for k in ("id", "when", "title")} for row in rows], ensure_ascii=False))
+        return OK
+    for row in rows:
+        print(f"{row['id']:18}  {row['when']}  {row['title']}")
+    if not rows:
+        complain("no threads yet")
+    return OK
+
+
+def cmd_show(args) -> int:
+    row = find_thread(args.thread)
+    if row is None:
+        complain(f"no single thread matches {args.thread}. brain threads lists them")
+        return USAGE
+    turns = [m for m in load_density(Path(row["path"]), limit=100_000) if m["role"] != "seed"]
+    if args.json:
+        print(json.dumps({"id": row["id"], "title": row["title"], "messages": turns}, ensure_ascii=False))
+        return OK
+    print("\n\n".join(f"{turn['role']}: {turn['text']}" for turn in turns))
+    return OK
+
+
+def run_screen(args) -> int:
+    folder = pick_folder(args.folder)
+    row = None
+    if getattr(args, "thread", None):
+        row = find_thread(args.thread)
+        if row is None:
+            complain(f"no single thread matches {args.thread}. brain threads lists them")
+            return USAGE
+    if not sys.stdout.isatty() or not sys.stdin.isatty():
+        complain('the screen needs a terminal. In a script, use: brain ask "your question"')
+        return USAGE
+    if curses is None:
+        complain("the screen needs the window library: py -m pip install --user windows-curses")
+        return FAILED
+
+    def start(scr) -> None:
+        art = not args.no_art and config_value("screen", "art") is not False
+        landing = Landing(scr, folder, art)
+        if row is not None:
+            landing.open_saved(row)
+        landing.run()
+
+    try:
+        if os.name != "nt":
+            curses.setupterm()
+            if not curses.tigetstr("cup"):
+                raise curses.error("it cannot move the cursor")
+        curses.wrapper(start)
+    except curses.error as exc:
+        complain(f"this terminal cannot show the screen (TERM={os.environ.get('TERM', '')}): {exc}")
+        return FAILED
+    return OK
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="brain",
+        description="Chat with Density Brain. With no command, opens the screen.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "examples:\n"
+            "  brain                              open the screen\n"
+            "  brain -C ~/site                    open it with a folder Brain can work in\n"
+            '  brain ask "what is a mutex?"       one answer, then exit\n'
+            '  git diff | brain ask "review this"\n'
+            '  brain ask -c "and in Rust?"        continue the last thread\n\n'
+            "exit codes: 0 ok, 1 failed, 2 bad usage, 3 not signed in"
+        ),
+    )
+    parser.add_argument("--version", action="version", version=f"brain {VERSION}")
+    parser.add_argument("-C", "--folder", metavar="DIR", help="a folder Brain may read, and change if you agree")
+    parser.add_argument("--no-art", action="store_true", help="plain home screen")
+    parser.add_argument("--preview", action="store_true", help=argparse.SUPPRESS)
+    parser.set_defaults(run=run_screen)
+    subs = parser.add_subparsers(title="commands", metavar="COMMAND")
+
+    def add(name: str, run, text: str) -> argparse.ArgumentParser:
+        sub = subs.add_parser(name, help=text, description=text[0].upper() + text[1:] + ".")
+        sub.set_defaults(run=run)
+        return sub
+
+    def folder_flag(sub: argparse.ArgumentParser) -> None:
+        sub.add_argument("-C", "--folder", metavar="DIR", default=argparse.SUPPRESS, help="a folder Brain may read")
+
+    ask = add("ask", cmd_ask, "ask one question and print the answer; reads piped input too")
+    ask.add_argument("prompt", nargs="*", help="the question")
+    folder_flag(ask)
+    ask.add_argument("--write", action="store_true", help="let Brain change files in the folder without asking")
+    which = ask.add_mutually_exclusive_group()
+    which.add_argument("-c", "--continue", dest="resume", action="store_true", help="continue the last thread")
+    which.add_argument("-t", "--thread", metavar="ID", help="continue this thread")
+    ask.add_argument("--no-save", action="store_true", help="keep no thread on this computer")
+    ask.add_argument("--json", action="store_true", help="print JSON")
+
+    login = add("login", cmd_login, "sign in on this device with an 8-digit code")
+    login.add_argument("--api-key", action="store_true", help="sign in with an API key, typed or piped in")
+    login.add_argument("--force", action="store_true", help="sign in again")
+    add("logout", cmd_logout, "remove the sign-in from this device")
+    add("status", cmd_status, "show the sign-in, the hub and where files are kept").add_argument(
+        "--json", action="store_true", help="print JSON")
+    threads = add("threads", cmd_threads, "list threads, newest first")
+    threads.add_argument("-n", "--limit", type=int, default=20, metavar="N", help="how many (20)")
+    threads.add_argument("--json", action="store_true", help="print JSON")
+    show = add("show", cmd_show, "print a thread")
+    show.add_argument("thread", nargs="?", default="last", help='an id, the start of one, or "last"')
+    show.add_argument("--json", action="store_true", help="print JSON")
+    resume = add("resume", run_screen, "open a thread on the screen")
+    resume.add_argument("thread", nargs="?", default="last", help='an id, the start of one, or "last"')
+    folder_flag(resume)
+    return parser
 
 
 def main(argv: list[str]) -> int:
@@ -2078,18 +2914,37 @@ def main(argv: list[str]) -> int:
         locale.setlocale(locale.LC_ALL, "")
     except locale.Error:
         pass
-    if "--preview" in argv:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace", **({"encoding": "utf-8"} if os.name == "nt" else {}))
+        except (AttributeError, ValueError):
+            pass
+    args = build_parser().parse_args(argv[1:])
+    if args.preview:
         preview()
-        return 0
-    if not sys.stdin.isatty() or not sys.stdout.isatty():
-        preview()
-        print("\nOpen a terminal and run density.")
-        return 0
+        return OK
     try:
-        curses.wrapper(lambda scr: Landing(scr).run())
+        code = args.run(args)
+        sys.stdout.flush()
+        return code
     except KeyboardInterrupt:
-        return 0
-    return 0
+        print("", file=sys.stderr)
+        return STOPPED
+    except SignInNeeded as exc:
+        complain(str(exc)[0].lower() + str(exc)[1:].rstrip(".") + ". Run: brain login")
+        return SIGNED_OUT
+    except BrainError as exc:
+        complain(str(exc))
+        return USAGE if isinstance(exc, BadUsage) else FAILED
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return OK
+    except tomllib.TOMLDecodeError as exc:
+        complain(f"{app_home() / 'config.toml'} is not valid TOML: {exc}")
+        return FAILED
+    except (OSError, ValueError) as exc:
+        complain(str(exc))
+        return FAILED
 
 
 if __name__ == "__main__":

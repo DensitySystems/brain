@@ -1,6 +1,5 @@
-# Install Density Brain CLI 0.1.0 for the current user.
+# Install Density Brain CLI for the current user.
 $ErrorActionPreference = "Stop"
-$Version = "0.1.0"
 
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Src = $Here
@@ -33,7 +32,7 @@ if (-not $Python) {
 
 & $Python.Exe @($Python.Prefix) -m pip install --user --disable-pip-version-check windows-curses
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "The window library could not be installed."
+    Write-Warning "The window library could not be installed. brain ask and the other commands work; the screen does not."
 }
 
 $Dest = Join-Path $env:LOCALAPPDATA "Brain"
@@ -54,7 +53,8 @@ $Parts = $UserPath -split ";" | Where-Object { $_ -and ($_ -ne $Dest) }
 $NewPath = (@($Dest) + $Parts) -join ";"
 [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
 
-Write-Output "Installed Density Brain CLI $Version"
+$Version = & $PyExe @($Python.Prefix) (Join-Path $Dest "brain") --version
+Write-Output "Installed $Version"
 Write-Output "Command: $(Join-Path $Dest 'brain.cmd')"
 Write-Output "Open a new terminal, then run brain."
 Write-Output "Sign-in: https://densitysystems.tech"

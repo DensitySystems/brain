@@ -1,8 +1,8 @@
 #!/bin/sh
-# Build the Linux and Windows install packages for Density Brain CLI 0.1.0.
+# Build the Linux and Windows install packages for Density Brain CLI.
 set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-version=0.1.0
+version=$(sed -n 's/^VERSION = "\(.*\)"$/\1/p' "$root/brain")
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 

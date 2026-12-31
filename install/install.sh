@@ -1,8 +1,7 @@
 #!/bin/sh
-# Install Density Brain CLI 0.1.0 for the current user.
+# Install Density Brain CLI for the current user.
 set -eu
 
-version=0.1.0
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 if [ -f "$here/brain" ]; then
     src=$here
@@ -14,17 +13,14 @@ else
 fi
 
 python=""
-for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
+for candidate in python3 python python3.14 python3.13 python3.12 python3.11; do
+    if command -v "$candidate" >/dev/null 2>&1 &&
+        "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
         python=$(command -v "$candidate")
         break
     fi
 done
 if [ -z "$python" ]; then
-    echo "Python 3.11 or newer is required." >&2
-    exit 1
-fi
-if ! "$python" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
     echo "Python 3.11 or newer is required." >&2
     exit 1
 fi
@@ -44,7 +40,7 @@ exec $(quote "$python") $(quote "$lib/brain") "\$@"
 EOF
 chmod 755 "$bindir/brain"
 
-echo "Installed Density Brain CLI $version"
+echo "Installed $("$bindir/brain" --version)"
 echo "Command: $bindir/brain"
 case ":$PATH:" in
     *":$bindir:"*) ;;

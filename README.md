@@ -1,10 +1,10 @@
 # Density Brain CLI
 
-Version 0.1.0.
+Version 0.2.0.
 
 Copyright 2026 Density Systems. Licensed under the [Apache License, Version 2.0](LICENSE).
 
-`brain` is a terminal client. Screens and files stay on this computer. Sign in at https://densitysystems.tech. A signed-in chat is sent to https://mcp.densitylabs.tech/mcp.
+`brain` is a terminal client. Sign in at https://densitysystems.tech. A signed-in chat is sent to https://mcp.densitylabs.tech/mcp. Threads are kept on this computer. When a folder is open, its file names and the files Brain reads are sent with the chat.
 
 Python 3.11 or newer is required. On Windows the installer also adds the window library.
 
@@ -27,3 +27,15 @@ powershell -ExecutionPolicy Bypass -File .\install\install.ps1
 ```
 
 The command is `%LOCALAPPDATA%\Brain\brain.cmd`. That folder is added to your user PATH. Open a new terminal, then run `brain`.
+
+## Use
+
+```sh
+brain                                 # the screen
+brain -C ~/site                       # with a folder; Brain asks before it changes a file
+brain login                           # sign in with an 8-digit code
+brain ask "what is a mutex?"          # one answer, then exit
+git diff | brain ask "review this"
+```
+
+`brain --help` lists the rest. F1 lists the keys.
