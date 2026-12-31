@@ -15,6 +15,7 @@ from brain_cli.app import App  # noqa: E402
 from brain_cli.contracts import (  # noqa: E402
     BrainError, Cancel, Canvas, DoneEvent, FailedEvent, Key, Reply, TextEvent,
 )
+from brain_cli.store import Store  # noqa: E402
 from brain_cli.testing import FakeTerminal, fake_context  # noqa: E402
 
 
@@ -40,9 +41,11 @@ class Screen:
 
     def draw(self, canvas: Canvas, app: App) -> None:
         shown = self.name
-        if app.queued:
-            shown += " " + "|".join(app.queued)
-        tail = app.partial or (app.thread.messages[-1].text if app.thread.messages else "")
+        if app.queue:
+            shown += " " + "|".join(app.queue)
+        tail = (app.live.text if app.live is not None else "") or (
+            app.thread.messages[-1].text if app.thread.messages else ""
+        )
         if tail:
             shown += " " + tail[-12:]
         canvas.put(0, 0, shown)
@@ -163,7 +166,29 @@ def whole(path: Path) -> list[dict]:
     return [json.loads(line) for line in raw.splitlines() if line]
 
 
+def _retry(read, tries: int = 5):
+    """A single write can be seen halfway. Count a tear only when it stays torn."""
+    last = None
+    for _ in range(tries):
+        try:
+            return read()
+        except OSError:
+            return None
+        except (json.JSONDecodeError, AssertionError) as exc:
+            last = exc
+            time.sleep(0.001)
+    if last is not None:
+        raise last
+    return None
+
+
 class AppLoop(unittest.TestCase):
+    def _settled(self, path: Path) -> None:
+        _retry(lambda: whole(path))
+
+    def _settled_json(self, path: Path) -> None:
+        _retry(lambda: json.loads(path.read_text(encoding="utf-8")))
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.home = Path(self._tmp.name)
@@ -174,6 +199,9 @@ class AppLoop(unittest.TestCase):
 
     def app(self, screens: dict, **kwargs: object) -> App:
         context = fake_context(home=self.home)
+        store = kwargs.pop("store", None)
+        if store is not None:
+            context.store = store
         if "turns" in kwargs or "backend" in kwargs:
             context.turns = kwargs.pop("turns")
         return App(context, self.term, screens=screens, **kwargs)
@@ -243,7 +271,8 @@ class AppLoop(unittest.TestCase):
         _current, peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         quiet._drain()
-        self.assertEqual(quiet.partial, expected)
+        self.assertIsNotNone(quiet.live)
+        self.assertEqual(quiet.live.text, expected)
         self.assertEqual(quiet.received, len(expected))
         self.assertLessEqual(quiet.pending_high_water, 32)
         self.assertGreater(quiet.pending_high_water, 1)
@@ -282,8 +311,8 @@ class AppLoop(unittest.TestCase):
 
         class QueueScreen(Screen):
             def draw(self, canvas: Canvas, app: App) -> None:
-                canvas.put(0, 0, "|".join(app.queued))
-                if app.queued == ["one", "two", "three"]:
+                canvas.put(0, 0, "|".join(app.queue))
+                if app.queue == ["one", "two", "three"]:
                     ready.set()
 
             def key(self, event: object, app: App) -> bool:
@@ -305,7 +334,7 @@ class AppLoop(unittest.TestCase):
         self.assertTrue(ready.wait(2), self.term.shown)
         self.assertIn("one|two|three", self.term.shown)
         self.term.events.append(Key("up"))
-        self.assertTrue(wait_until(lambda: app.queued == ["one", "two"] and app.draft.text == "three", 2))
+        self.assertTrue(wait_until(lambda: app.queue == ["one", "two"] and app.draft.text == "three", 2))
         hold.release.set()
         self.assertTrue(wait_until(lambda: hold.prompts == ["first", "one", "two"], 2), hold.prompts)
         app.quit(0)
@@ -447,7 +476,7 @@ class AppLoop(unittest.TestCase):
 
     def test_killed_thread_is_whole_and_the_draft_returns(self) -> None:
         hold = Hold("half-answer")
-        app = self.app({"view": lambda: Screen("view")}, turns=Script(hold))
+        app = self.app({"view": lambda: Screen("view")}, turns=Script(hold), store=Store(self.home))
         app.push("view")
         log = self.home / "logs" / f"{app.thread.id}.jsonl"
         torn = {"n": 0}
@@ -456,10 +485,10 @@ class AppLoop(unittest.TestCase):
         def watch() -> None:
             while not stop.is_set():
                 try:
-                    whole(log)
+                    self._settled(log)
                     partial = self.home / "logs" / f"{app.thread.id}.partial"
                     if partial.exists():
-                        json.loads(partial.read_text(encoding="utf-8"))
+                        self._settled_json(partial)
                 except OSError:
                     pass  # The name was mid-replace, or Windows still had it open.
                 except (json.JSONDecodeError, AssertionError):
@@ -480,11 +509,18 @@ class AppLoop(unittest.TestCase):
         app._post(lambda: app.send("later"))
         partial = self.home / "logs" / f"{app.thread.id}.partial"
         draft_path = self.home / "drafts" / app.thread.id
-        self.assertTrue(wait_until(
-            lambda: partial.exists() and "half-answer" in partial.read_text(encoding="utf-8")
-            and draft_path.exists() and "later" in draft_path.read_text(encoding="utf-8"),
-            2,
-        ))
+        def parked() -> bool:
+            try:
+                return (
+                    partial.exists()
+                    and "half-answer" in partial.read_text(encoding="utf-8")
+                    and draft_path.exists()
+                    and "later" in draft_path.read_text(encoding="utf-8")
+                )
+            except OSError:
+                return False
+
+        self.assertTrue(wait_until(parked, 2))
         # As if the process was killed: leave the loop without shutdown, then let the turn end.
         app._shutdown = lambda: None  # type: ignore[method-assign]
         app._quit = True
@@ -502,15 +538,15 @@ class AppLoop(unittest.TestCase):
         self.assertEqual(json.loads(partial.read_text(encoding="utf-8"))["text"], "half-answer")
         left = json.loads(draft_path.read_text(encoding="utf-8"))
         self.assertEqual(left["text"], "still typing")
-        self.assertEqual(left["queued"], ["later"])
+        self.assertEqual(left["queue"], ["later"])
 
-        revived = self.app({"view": lambda: Screen("view")})
+        revived = self.app({"view": lambda: Screen("view")}, store=Store(self.home))
         seen: dict[str, str] = {}
 
         class Remember(Screen):
             def draw(self, canvas: Canvas, app: App) -> None:
                 seen["draft"] = app.draft.text
-                seen["queued"] = "|".join(app.queued)
+                seen["queued"] = "|".join(app.queue)
                 texts = [message.text for message in app.thread.messages]
                 seen["messages"] = "|".join(texts)
                 canvas.put(0, 0, "back")

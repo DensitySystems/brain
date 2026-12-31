@@ -20,8 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import (
-    Answer, BrainError, Cancel, Canvas, Change, Context, DoneEvent, FailedEvent, InputEvent, Key,
-    Message, Paste, ResetEvent, Resize, StatusEvent, StepEvent, Terminal, TextEvent, Thread, TurnEvent,
+    Answer, BrainError, Cancel, Canvas, Change, Context, DoneEvent, FailedEvent, InputEvent, Key, Live,
+    Message, Mode, Paste, PromptEvent, ResetEvent, Resize, StatusEvent, StepEvent, Terminal, TextEvent,
+    Thread, TurnEvent, settled,
 )
 
 FRAME = 1 / 60
@@ -126,13 +127,13 @@ class App:
         self.workspace: Any = None
         self.draft = make_draft()
         self.busy = False
+        self.live: Live | None = None
+        self.queue: list[str] = []  # Sent while busy, oldest first. Up takes the newest back.
+        raw_mode = context.settings.get("changes.mode")
+        self.mode: Mode = raw_mode if raw_mode in ("ask", "write", "read-only") else "ask"
         self.message = ""
-        self.status = ""
-        self.partial = ""  # Answer text since the last frame boundary. Not saved as a line yet.
-        self.queued: list[str] = []  # Sent while busy. Up takes the last one back.
         self.history: list[str] = []  # Drafts cleared with Esc Esc. Newest last.
         self.sent: list[str] = []
-        self.steps: list[str] = []
         self.received = 0  # Characters posted by the turn, before they are drawn.
         self.pending_high_water = 0
         self._report_seq = 0
@@ -210,11 +211,26 @@ class App:
         if not str(text).strip():
             return
         if self.busy:
-            self.queued.append(text)
+            self.queue.append(text)
             self._save_unsent()
             self._dirty = True
             return
         self._begin(text)
+
+    def unqueue(self) -> str:
+        """Take back the newest message waiting to be sent. Empty when nothing is waiting."""
+        if not self.queue:
+            return ""
+        text = self.queue.pop()
+        self.draft.set(text)
+        self._save_unsent()
+        self._dirty = True
+        return text
+
+    def add(self, message: Message) -> None:
+        """Into the thread and its file, without asking Brain."""
+        self._commit(message)
+        self._dirty = True
 
     def stop(self) -> None:
         cancel = self._cancel
@@ -234,8 +250,8 @@ class App:
             self.stop()
         self._save_unsent()
         self.thread = thread
-        self.partial = ""
-        self.queued.clear()
+        self.live = None
+        self.queue.clear()
         self._load_unsent()
         self._recover_partial()
         self._dirty = True
@@ -267,15 +283,18 @@ class App:
 
         threading.Thread(target=runner, daemon=True).start()
 
-    def decide(self, answer: Answer) -> None:
-        """The approval screen's answer. Missing that screen refuses the change."""
+    def answer(self, answer: Answer) -> None:
+        """The approval screen's answer. "always" allows the rest of this thread."""
+        if answer == "always":
+            self.mode = "write"
         pending = self._decision
         if pending is None:
             return
         box, done = pending
-        box["answer"] = answer
+        box["answer"] = "yes" if answer == "always" else answer
         self._decision = None
         done.set()
+        self._dirty = True
 
     def handle(self, event: InputEvent) -> None:
         self.message = ""
@@ -373,8 +392,8 @@ class App:
         if name == "enter":
             self._send_draft()
             return
-        if name == "up" and self.queued:
-            self._take_back()
+        if name == "up" and self.queue:
+            self.unqueue()
 
     def _ctrl_c(self) -> None:
         # Stop an answer, else clear the draft, else a second press inside the window quits.
@@ -436,11 +455,6 @@ class App:
         self._save_unsent()
         self.send(text)
 
-    def _take_back(self) -> None:
-        self.draft.set(self.queued.pop())
-        self._save_unsent()
-        self._dirty = True
-
     def _new_thread(self) -> None:
         if self.busy:
             self.stop()
@@ -448,9 +462,8 @@ class App:
         folder = self.thread.folder
         self.thread = self.context.store.new(folder)
         self.draft.set("")
-        self.queued.clear()
-        self.partial = ""
-        self.steps.clear()
+        self.queue.clear()
+        self.live = None
         self._saved_text = ""
         self._load_unsent()
         self._dirty = True
@@ -529,9 +542,7 @@ class App:
         self._generation += 1
         generation = self._generation
         self.busy = True
-        self.partial = ""
-        self.status = ""
-        self.steps.clear()
+        self.live = Live(started=time.monotonic())
         with self._lock:
             self._chunks.clear()
         self._cancel = Cancel()
@@ -556,8 +567,12 @@ class App:
             emit(FailedEvent(BrainError("internal", "Something went wrong in the client.")))
 
     def _approve(self, change: Change) -> Answer:
-        if self._cancel is not None and self._cancel.cancelled:
+        # A stopped turn does not ask. A mode that is already settled does not ask either.
+        if self._quit or (self._cancel is not None and self._cancel.cancelled):
             return "no"
+        chosen = settled(self.mode)
+        if chosen is not None:
+            return chosen
         if "approve" not in self._screens:
             return "no"
         box: dict[str, Answer] = {}
@@ -600,9 +615,7 @@ class App:
             events, self._incoming = self._incoming, []
             jobs, self._jobs = self._jobs, []
         if chunks:
-            self.partial += "".join(chunks)
-            self._dirty = True
-            self._save_partial()
+            self._grow("".join(chunks))
         for event in events:
             self._apply(event)
         for job in jobs:
@@ -613,22 +626,23 @@ class App:
 
     def _apply(self, event: TurnEvent) -> None:
         if isinstance(event, TextEvent):
-            self.partial += event.text
-            self._dirty = True
-            self._save_partial()
+            self._grow(event.text)
             return
         if isinstance(event, StatusEvent):
-            self.status = event.text
+            self._ensure_live().status = event.text
             self._dirty = True
             return
         if isinstance(event, StepEvent):
-            self.steps.append(event.text)
-            # Shown, not kept. The store never sees a step or an error.
-            self.thread.messages.append(Message("step", event.text, at=_utc()))
+            self._ensure_live().steps.append(Message("step", event.text, at=_utc()))
+            self._dirty = True
+            return
+        if isinstance(event, PromptEvent):
+            self._ensure_live().prompt = event
             self._dirty = True
             return
         if isinstance(event, ResetEvent):
-            self.partial = ""
+            if self.live is not None:
+                self.live.text = ""
             self._clear_partial()
             self._dirty = True
             return
@@ -646,8 +660,8 @@ class App:
             return
         self.busy = False
         self._finished = self._generation
-        self.partial = ""
-        self.status = ""
+        self._land_steps()
+        self.live = None
         self._clear_partial()
         if event.reply.text:
             self._commit(Message("brain", event.reply.text, at=_utc()))
@@ -664,28 +678,46 @@ class App:
         if stopped:
             self._keep_stopped()
         else:
-            self.partial = ""
+            self._land_steps()
+            self.live = None
             self._clear_partial()
-            self.thread.messages.append(Message("error", error.message, at=_utc()))
+            self.context.store.append(self.thread, Message("error", error.message, at=_utc()))
             self.notify(error.message)
             self._save_unsent()
-        self.status = ""
         self._dirty = True
+
+    def _ensure_live(self) -> Live:
+        if self.live is None:
+            self.live = Live(started=time.monotonic())
+        return self.live
+
+    def _grow(self, text: str) -> None:
+        self._ensure_live().text += text
+        self._dirty = True
+        self._save_partial()
+
+    def _land_steps(self) -> None:
+        """Steps stay in the thread so they can be unfolded. They are not written."""
+        if self.live is None:
+            return
+        for step in self.live.steps:
+            self.context.store.append(self.thread, step)
 
     def _keep_stopped(self) -> None:
         """What already arrived stays, with a note that the turn was stopped."""
-        text = self.partial
-        self.partial = ""
+        text = self.live.text if self.live is not None else ""
+        self._land_steps()
+        self.live = None
         self._clear_partial()
         if text:
             self._commit(Message("brain", text, at=_utc()))
         self._commit(Message("note", "Stopped.", at=_utc()))
 
     def _next_queued(self) -> None:
-        if self._quit or not self.queued:
+        if self._quit or not self.queue:
             self._save_unsent()
             return
-        self._begin(self.queued.pop(0))
+        self._begin(self.queue.pop(0))
 
     def _commit(self, message: Message) -> None:
         self.context.store.append(self.thread, message)
@@ -774,14 +806,15 @@ class App:
         # Beside the thread, never inside it, so a kill cannot tear a saved line.
         self._partial_at = time.monotonic()
         self._partial_due = False
-        if not self.partial:
+        text = self.live.text if self.live is not None else ""
+        if not text:
             self._clear_partial()
             return
         try:
             # No fsync: this is rewritten many times a second and must not delay a key.
             atomic_write(
                 self._partial_path(),
-                json.dumps({"text": self.partial}, ensure_ascii=False),
+                json.dumps({"text": text}, ensure_ascii=False),
                 sync=False,
             )
         except OSError:
@@ -823,7 +856,7 @@ class App:
         text = str(getattr(self.draft, "text", "") or "")
         self._saved_text = text
         path = self._unsent_path()
-        if not text and not self.queued:
+        if not text and not self.queue:
             try:
                 path.unlink(missing_ok=True)
             except OSError:
@@ -832,7 +865,7 @@ class App:
         try:
             atomic_write(
                 path,
-                json.dumps({"text": text, "queued": list(self.queued)}, ensure_ascii=False),
+                json.dumps({"text": text, "queue": list(self.queue)}, ensure_ascii=False),
             )
             self._remember_open()
         except OSError:
@@ -850,7 +883,8 @@ class App:
         if not isinstance(data, dict):
             return
         self.draft.set(str(data.get("text") or ""))
-        self.queued = [item for item in data.get("queued") or [] if isinstance(item, str)]
+        waiting = data.get("queue", data.get("queued")) or []
+        self.queue = [item for item in waiting if isinstance(item, str)]
         self._saved_text = str(self.draft.text)
 
     def _watch_draft(self) -> None:
@@ -865,7 +899,7 @@ class App:
         if worker is not None:
             worker.join(timeout=1.0)
         self._drain()
-        if self.busy or self.partial:
+        if self.busy or (self.live is not None and self.live.text):
             self._keep_stopped()
             self.busy = False
         self._save_unsent()
