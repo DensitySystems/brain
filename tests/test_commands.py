@@ -161,6 +161,11 @@ class Commands(unittest.TestCase):
         self.hub.replies = ["On it.\n\n" + EDIT, "fin"]
         self.assertEqual(self.brain("ask", "-C", ".", "--write", "go")[1], "fin\n")
         self.assertEqual((self.work / "keep.txt").read_text(), "new\n")
+        (self.work / "keep.txt").write_text("long line\n" * 500)
+        self.hub.replies = [EDIT, "fin"]
+        self.brain("ask", "-C", ".", "--write", "go")
+        self.assertIn("too long to replace", self.hub.prompts[-1])
+        self.assertEqual((self.work / "keep.txt").read_text(), "long line\n" * 500)
         (self.work / "keep.txt").write_bytes(b"old\r\n")
         self.hub.replies = [EDIT, "fin"]
         self.brain("ask", "-C", ".", "--write", "go")

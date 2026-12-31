@@ -38,7 +38,7 @@ try:
 except ImportError:
     termios = None
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 USER_AGENT = "Density-Brain-CLI/" + VERSION
 
 # Printable ASCII, the ascii charset of the digital-rain pattern
@@ -146,6 +146,7 @@ PLAIN_SEED = (
 SLASH = ("close", "copy", "help", "login", "logout", "new", "open", "quit", "retry", "threads")
 NEW_LINE = "\\ enter" if os.name == "nt" else "^J"
 FIRST_TURN = 'Reply to the latest user message.'
+READ_CAP = 4000
 PROMPT_CAP = 8000  # The hub refuses a longer prompt.
 MAX_STEPS = 8
 TOOL_KINDS = ("read", "list", "edit", "search")
@@ -615,9 +616,9 @@ def apply_tool(kind: str, arg: str, reply: str, folder: Path, approve=None) -> s
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError):
             return "That file could not be read."
-        if len(text) <= 4000:
+        if len(text) <= READ_CAP:
             return text
-        return text[:4000] + "\nThis read was cut."
+        return text[:READ_CAP] + "\nThis read was cut."
     body = file_body(reply)
     if body is None:
         return "The reply had no file."
@@ -626,6 +627,8 @@ def apply_tool(kind: str, arg: str, reply: str, folder: Path, approve=None) -> s
         old = raw.decode("utf-8").replace("\r\n", "\n")
     except (OSError, UnicodeError):
         return "That file could not be read, so it was not replaced."
+    if len(old) > READ_CAP:  # Brain has only seen the start, so it would drop the rest.
+        return f"{arg} is over {READ_CAP} characters, too long to replace whole. It was not changed."
     if approve is None or not approve(arg, change_lines(old, body)):
         return REFUSED + arg + " was not written. Do not try it again. Say in words what you would change."
     try:
