@@ -599,7 +599,7 @@ stand-in add it in their own test through `Hub.routes`, a dict from path to a fu
 - A write is atomic: a new file beside it, then a rename. A folder that is a link target, a full disk
   and a read-only file all end in a plain sentence with the old file untouched.
 - The journal lets `undo` take back a turn after a restart. It refuses when the file changed since,
-  and says which one.
+  and says which one. `redo` puts it back, until the next change.
 - `list` should help Brain choose: sizes, and folders with a count. 40 names is too few for a real
   project; the prompt is small, so make each character count.
 
@@ -613,7 +613,8 @@ stand-in add it in their own test through `Hub.routes`, a dict from path to a fu
 2. A 5,000 line file: read a range, replace one line in the middle, the rest is byte for byte the same.
 3. `replace` with no match and with two matches changes nothing and tells Brain enough to fix it.
 4. Kill the process at any point of a write: the file is the old one or the new one.
-5. `undo` after a restart gives back the exact bytes; a second `undo` goes one turn further.
+5. `undo` after a restart gives back the exact bytes; a second `undo` goes one turn further, and
+   `redo` walks forward again.
 6. `.gitignore` answers match `git check-ignore` on a prepared tree of 200 paths.
 7. Listing a tree of 50,000 files takes under a second and stops at the cap.
 
@@ -874,7 +875,7 @@ Tracked on the board, not here. What the client may rely on is in 7.9.
 - Also `pyproject.toml`, so `pipx install git+https://github.com/DensitySystems/brain` and
   `uv tool install` work. Nothing is published to PyPI; that needs an account and is not ours to open.
 - A release is made by a workflow when a tag `v*` is pushed: test, build, checksums, notes from the
-  commits. Don't push a tag; a release is the owner's call.
+  commits. Lane 27 pushes the first tag, not this one.
 - `update` looks at the latest release, says what is new, checks the sum, swaps the file, and keeps the
   old one for `--rollback`. Installed with pipx or uv, it says which command to use instead.
 - It never looks for updates by itself.
@@ -921,9 +922,460 @@ Tracked on the board, not here. What the client may rely on is in 7.9.
 
 ## 10. Lanes, wave 2
 
-Being written: chat, home, pickers, approvals, slash commands and keys, `ask`, plain chat, thread
-commands, completion and docs, doctor. They need lanes 01, 08 to 13.
+Ten lanes, side by side with each other. Each builds against the fakes from the first minute, and is
+finished once the lanes it names have landed and its proof passes against the real parts.
+
+A screen draws the whole canvas it is given, does nothing slow, and asks for slow work through
+`App.call`. Every screen lane proves the same four things besides its own list:
+
+- It draws at 24 by 80, 15 by 40 and 60 by 200, with nothing cut in the middle of a word it needs.
+  Under 15 by 40 the app says the window is too small, and keeps the draft.
+- It draws the same with `mono` as with `dark`: no meaning is lost.
+- Its bottom line names the keys that work right now, and only those.
+- A saved picture of each state in `tests/golden/<screen>/`, as text, compared on every push.
+
+### 17 The chat screen
+
+**Goal.** The place people spend their day. The answer appears as it is written, and nothing on the
+screen jumps.
+
+**Needs.** 08, 09, 10, 11, 12, 13. Better with 16 and 19.
+
+**Facts**
+- It draws from `App.thread`, `App.live`, `App.queue`, `App.draft`, `App.mode` and `App.message`, and
+  keeps no copy of any of them.
+- From the top: one line with the thread's title and folder, the chat, the queue, the draft, one line
+  of keys. The draft grows to a third of the screen, then scrolls inside itself.
+- Before the first word arrives: what is happening and for how long. "reading app.py, 6 s". After it:
+  the text itself, and the seconds stay on the bottom line.
+- Someone who has scrolled up stays where they are while text arrives, and a line says there is more
+  below. At the bottom, it follows.
+- Steps of a turn fold to one line, "3 steps, 1 change". Ctrl-O opens all of them or closes all of them.
+- `PromptEvent.left_out` over zero: one dim line where the cut is, "Brain no longer sees what is above".
+- An error sits where the answer would be, with its hint, and `r` on an empty draft tries again.
+- Queued messages show dim under the chat. Up on an empty draft takes the newest one back.
+- Esc twice on an empty draft puts a mark on the last message of the person's. Up and Down move it,
+  Enter forks the thread there with that message back in the draft. The old thread stays.
+- `@` opens the file list from lane 19 beside the word; `/` the command list; Tab completes both.
+- `!` at the start turns the draft's border to another role and says it runs here, on this computer.
+- Ctrl-G through `editor.edit` and `Terminal.suspend`.
+- Links in an answer are links. Copying with the mouse must work, so the wheel is off by default.
+
+**Settings.** `screen.fold_steps`.
+
+**Owns.** `screens/chat.py`, `screens/_chat_*.py`, `tests/test_chat_screen.py`, `tests/golden/chat/`.
+
+**Proof**
+1. A 4,000 word answer in small pieces: every frame shows a beginning of the final picture, and no line
+   above the last block moves.
+2. Scrolled up during an answer: the lines on screen do not change until End.
+3. A `ResetEvent` removes the talk and leaves no trace on the next frame.
+4. A thread of 10,000 messages: open under 300 ms, a page up under 16 ms.
+5. Each state has a picture: empty, waiting, streaming, steps folded and open, failed, stopped, queued,
+   text left out, shell line, go back, too small.
+6. Resizing in the middle of an answer keeps the first line on screen where it was, give or take a row.
+7. Text from Brain that looks like a key hint, a prompt or a file step is shown as Brain's words.
+
+### 18 Home
+
+**Goal.** The first screen says whose this is in one look, and gets out of the way.
+
+**Needs.** 08, 12, 13.
+
+**Facts**
+- Keep what 0.3.1 has: the brain drawn in code, the blue rain, the name fading in, the ring. It is the
+  product's face. Lift the drawing from `brain_lines` and what is around it; improve it, don't replace it.
+- Typing starts a chat at once, with that key already in the draft. Nothing has to be opened first.
+- Under the art: the last three threads, the folder, and whether Brain is there. The sign-in state is
+  looked up off the thread and never holds up the first frame.
+- Not signed in: the same screen, and Enter signs in, with the code large enough to read from a chair.
+- The first time ever: three lines that say what Brain is, what it can do in a folder and what is sent.
+- The art moves only while it is seen, stops after 20 seconds without a key, and is off for `mono`,
+  over ssh, under 24 by 80, with `BRAIN_NO_MOTION`, or when a frame takes too long.
+
+**Settings.** `screen.art`, `screen.motion`.
+
+**Owns.** `screens/home.py`, `screens/login.py`, `ui/art.py`, `tests/test_home.py`, `tests/golden/home/`.
+
+**Proof**
+1. First frame under 150 ms from starting the program, with the hub unreachable.
+2. The first key typed is in the draft, also when it is typed before the first frame.
+3. Processor time: under 3% of a core with the art moving, under 1% once it stopped.
+4. The sign-in screen through code, waiting, approved, expired and no network, on a fake clock.
+5. With a fixed seed, frame 0, 30 and 200 are the same on every system.
+
+### 19 Pickers
+
+**Goal.** Any thread, folder or file is a few letters away.
+
+**Needs.** 04, 05, 08, 12, 13.
+
+**Facts**
+- One list part, used for threads, folders, files and by the palette of lane 21: type to narrow, the
+  letters that matched stand out, Enter takes it, Esc leaves with nothing changed.
+- `rank` in section 6. The start of a word and letters side by side count for more; a file's own name
+  counts for more than its folders. The same words always give the same order.
+- Threads: title, folder, how long ago. A word that is not in a title is looked for in what was said,
+  off the thread, and those come under the others. Rename and delete from here; delete asks once.
+- Folders: where `brain` was started, then recent ones, then those in `projects.dir`. A typed path works
+  too, with Tab.
+- Files: from `Workspace.files`. `#20-45` after a name stays as typed.
+- `projects.open = "grok"` starts Grok Build in the folder chosen, as 0.1.0 did for everyone. 0.3.1 kept
+  it as a setting. It must stay a setting, and `brain` is the default.
+
+**Settings.** `projects.dir`, `projects.open`.
+
+**Owns.** `ui/fuzzy.py`, `ui/listbox.py`, `screens/threads.py`, `screens/folders.py`, `screens/files.py`,
+`tests/test_pickers.py`, `tests/golden/pickers/`.
+
+**Proof**
+1. A table of 40 searches over a fixed list, with the first result each must give.
+2. 50,000 files: a key to a new list in under 30 ms.
+3. Search in what was said, over 2,000 threads: typing never waits for it, and an old search never
+   overwrites a newer one.
+4. Delete, then the same place in the list. Delete of the open thread starts a new one.
+5. Names with wide characters, control characters and 300 letters.
+
+### 20 Allowing changes
+
+**Goal.** A person can see exactly what will happen to their file, and decide in one key.
+
+**Needs.** 04, 08, 11, 12, 13.
+
+**Facts**
+- `Mode`, `settled` and `Answer` in the contracts. The app decides when to ask; this lane is what the
+  person sees and the names of the modes.
+- The screen `approve` gets `change=` and calls `App.answer`. Keys: `y` yes, `n` or Esc no, `a` yes to
+  all in this thread. Enter does nothing here: people press it without reading.
+- The change shows as lines taken out and put in, with three lines around, line numbers, the words that
+  changed inside a line marked, and the counts. A new file shows whole. Long ones scroll.
+- What cannot be seen is said in words: spaces at a line's end, a changed line ending, a missing last
+  newline, characters that hide or turn text around.
+- Keys typed before the screen appeared must not answer it. Ignore what comes in the first 300 ms.
+- `no` can carry a reason: `n` answers at once; `N` opens one line that goes to Brain with the refusal.
+- Shift-Tab goes through ask, write, read-only. The chat's bottom line always says which when it is not `ask`.
+- `write` starts from a person's key or flag, never from a file in the folder and never from Brain.
+- The text form of a change, for `brain ask`, is the same content through `render/diff.py`.
+
+**Settings.** `changes.mode`.
+
+**Owns.** `render/diff.py`, `screens/approve.py`, `tests/test_approve.py`, `tests/golden/approve/`.
+
+**Proof**
+1. For 500 random pairs of texts, applying what `diff.py` shows to the old one gives the new one.
+2. A file with every hidden thing in the list: each is named on screen.
+3. Keys queued before the screen opens are not an answer.
+4. `a` holds for this thread only. A new thread, a fork and a restart ask again.
+5. A 20,000 line change opens in under 200 ms.
+6. No path from `.brain.toml`, a thread file or a reply leads to `write`. A test for each.
+
+### 21 Slash commands, palette, help and keys
+
+**Goal.** Everything the app can do has a name, a key, and one place to find both.
+
+**Needs.** 04, 05, 06, 13, 16, 19.
+
+**Facts**
+- One table of actions: name, help, default key, what it runs. The palette, the help screen, the hints and
+  the keymap all read it, so they cannot disagree.
+- `/new /threads /open /close /rename /fork /delete /export /copy /undo /redo /retry /status
+  /config /theme /login /logout /help /quit`, and `/clear` as another name for `/new`. There is one
+  model, so there is no command to choose it.
+- `/copy` takes the last answer, `/copy code` the last code block, `/copy 2` the second block from the end.
+- `/undo` takes back the last message, its answer, and the file changes of that turn; it says which files.
+  When a file has changed since, the message stays too and it says why. `/redo` is the way back.
+- A command that is not known is not sent to Brain. It names the closest one.
+- `keys.<action>` is a key, a list of keys, or "" for none. A key used twice, or one the terminal can
+  never send, is a warning that names both.
+- Help shows the keys as this terminal can send them, so shift+enter only where it works.
+- The first press of `^P` and `^R` after coming from 0.3.x says where the old one went, once.
+
+**Settings.** `keys.<action>`.
+
+**Owns.** `slash/`, `ui/keymap.py`, `ui/actions.py`, `screens/palette.py`, `screens/help.py`,
+`tests/test_slash.py`, `tests/golden/help/`.
+
+**Proof**
+1. Every action has a name, a help line, and shows in the palette and in help.
+2. Every row of 7.5 is bound, on every screen that has it.
+3. `/undo` and `/redo` over three turns, two with file changes, give the same bytes and the same thread.
+4. Every slash command run while busy, signed out, without a folder and in an empty thread: a sentence,
+   never an exception.
+5. A keys table with a clash, an unknown action, a bad key and an empty one.
+
+### 22 `brain ask`
+
+**Goal.** The one people put in scripts. It behaves the same today, tomorrow and in a pipe.
+
+**Needs.** 01, 02, 03, 04, 05.
+
+**Facts**
+- Every 0.3.1 form keeps working. 7.4 is the output, 7.2 the exit codes, 7.3 the words.
+- The question comes from words, stdin, or both, as now: words first, then what was piped.
+- `-f FILE`, more than once, `-f -`, and a line range as in 7.6. A file that does not fit is an error that
+  says by how much, never a silent cut.
+- `-C DIR` opens a folder. Changes: on a terminal it asks; anywhere else a change is refused and the exit
+  code is 4, unless `--write`. `--read-only` never offers one.
+- On a terminal the answer comes as it is written, formatted; into a pipe it is the plain text, whole
+  words, flushed as it comes. `--raw` is plain on a terminal too.
+- `-x` prints only the first code block, `-xl` the last, with nothing around it. No block: exit 1.
+- `-T NAME` uses a template from settings, with `{input}` and `{name}` filled from `-p name value`. A
+  template from a project file is shown the first time, since it comes from the folder.
+- `-c` goes on in the last thread, `-t` in a named one. `--no-save` leaves nothing behind.
+- `--timeout SECONDS` covers the whole turn.
+
+**Settings.** `templates.<name>`.
+
+**Owns.** `commands/ask.py`, `commands/_templates.py`, `tests/test_ask.py`.
+
+**Proof**
+1. Every `ask` line in 0.3.1's tests, unchanged.
+2. stdout holds the answer and nothing else, with every flag, on success and on every failure in 7.3.
+3. `--events` read back by a small reader for a turn with steps, a change, a refusal and an error.
+4. `brain ask ... | head -1` ends quietly and cancels the call.
+5. Ctrl-C at each stage: exit 130, the hub's connection closed, the thread whole.
+6. Run from cron, with no terminal, no HOME, and stdin open and silent.
+7. The exit code for each row of 7.2.
+
+### 23 `brain chat`
+
+**Goal.** The whole conversation without drawing a screen: for screen readers, dumb terminals and logs.
+
+**Needs.** 01, 03, 04, 05, 21.
+
+**Facts**
+- It only ever writes forward. No cursor moves, no colour needed, no spinner. A wait is a word when it
+  starts and one more every 15 seconds.
+- Who is speaking is said in words at the start of a line: `you:`, `brain:`, `step:`.
+- Lines are read with `readline` where Python has it. `"""` on its own starts and ends a longer message.
+- The slash commands work, except those that need a screen; those say which command does the same.
+- A change to approve is read out as text, then `Write this to app.py? yes, no, all`. Whole words.
+- `brain` on a terminal it cannot draw on says so and points here. It does not switch by itself.
+
+**Owns.** `commands/chat.py`, `tests/test_chat_plain.py`.
+
+**Proof**
+1. A whole session through a pipe: two questions, a change refused, one allowed, a slash command, the end.
+2. The output holds no escape codes with `TERM=dumb`, and no carriage returns ever.
+3. Ctrl-C stops an answer and keeps the chat; at the prompt it ends it. End of file ends it with exit 0.
+4. A pasted message of several lines between `"""` arrives as one.
+
+### 24 Threads from the command line
+
+**Goal.** Everything someone has said to Brain can be found, kept and thrown away without the screen.
+
+**Needs.** 01, 05.
+
+**Facts**
+- `threads show search export rename fork rm resume`, and the 0.3.1 lines as they were.
+- `show` and `export` take an id, the start of one, or `last`. A start that fits two names both.
+- `search WORDS` prints id, time, title and the line, with the words marked on a terminal.
+- `export` writes Markdown, JSON or HTML by `--format` or the name's ending. HTML is one file with no
+  outside links and nothing in it that runs.
+- `rm` asks on a terminal and needs `--yes` anywhere else. `rm --older-than 30d` lists first.
+- `resume` opens the screen in that thread.
+- Long output goes through `$PAGER` on a terminal, never in a pipe, and not when it fits.
+
+**Owns.** `commands/threads.py`, `show.py`, `search.py`, `export.py`, `rename.py`, `fork.py`, `rm.py`,
+`resume.py`, `brain_cli/export.py`, `tests/test_threads_cmd.py`.
+
+**Proof**
+1. Every thread command in 0.3.1's tests, unchanged.
+2. JSON export read back gives the same messages. A thread with every kind of Markdown, script tags and
+   control characters exports to HTML that runs nothing.
+3. `--json` on each that lists, one shape for all of them.
+4. `rm` with no terminal and no `--yes`: exit 2, nothing removed. `--older-than` at the exact edge.
+5. 5,000 threads: `threads -n 20` under 200 ms with starting up.
+
+### 25 Completion, manual and docs
+
+**Goal.** People find the right flag from the keyboard, and the docs never say something untrue.
+
+**Needs.** 01. The rest as they land.
+
+**Facts**
+- Completion is made from the parser, so a new command is in it with no work. Real ones for bash, zsh, fish
+  and PowerShell, with help text where the shell shows it. Thread ids, settings keys and folders too.
+- A completion must answer in under 150 ms, touch no network, and print nothing on an error.
+- `brain help TOPIC` and a man page from the same source.
+- `README.md`: what it is in two sentences, one line to install, a picture, then what people do with it.
+  Under 200 lines. What is sent where, in plain words. `docs/` for the rest: scripting, keys, settings,
+  file steps, trouble.
+- Every command in the docs is run by a test. The settings and keys tables are made from the code.
+- 0.1.0's README said nothing left the computer, which was not true. Every sentence about privacy is checked
+  against what `hub/` and `auth.py` send.
+- `CHANGELOG.md` from 0.1.0, written for people.
+
+**Owns.** `commands/completion.py`, `commands/help.py`, `README.md`, `CHANGELOG.md`, `docs/`,
+`tests/test_completion.py`, `tests/test_docs.py`.
+
+**Proof**
+1. Each shell itself, started in a test, completes commands, flags, thread ids, files with spaces.
+2. Every fenced command in the docs runs against the stand-in, or is marked with why it can't.
+3. The tables in the docs match the code, or the test fails.
+4. No dead links inside the repo.
+
+### 26 When something is wrong
+
+**Goal.** `brain doctor` says what is broken and what to type to fix it. A crash leaves something useful.
+
+**Needs.** 01, 06, 07, 08.
+
+**Facts**
+- Checks, each one line, pass, warn or fail, with the fix: Python, version, where it runs from, the path,
+  the app home and its rights, settings, plug-ins that did not load, terminal and colours, the network, the
+  account site, the hub, the key, damaged threads, the clock.
+- `--fix` does what is safe: rights, a stale index, a terminal left in a bad state. It never removes a thread.
+- `--json`. Exit 1 when anything failed.
+- `--debug` on any command writes to stderr what is sent and how long it took: addresses, sizes, codes,
+  times. Not the prompt, not the answer, never the key.
+- A crash writes a report with version, system, terminal, the traceback and the last 50 events by type.
+  No text anyone typed, no file names, no key. It says where the report is, and nothing is sent.
+
+**Owns.** `commands/doctor.py`, `brain_cli/debug.py`, `brain_cli/crash.py`, `tests/test_doctor.py`.
+
+**Proof**
+1. Each check broken on purpose, one at a time: that one line changes and the fix named does fix it.
+2. A key, a prompt and a file name planted everywhere: none is in `--debug` output or a report.
+3. A crash in a command, a screen, a turn's thread and a plug-in: one sentence, a report, the terminal clean.
+4. With no network it finishes in under 10 seconds.
+
+---
 
 ## 11. Lanes, wave 3
 
-Being written: assembly, the live run, breaking it.
+One after the other, one worker each. 28 and 29 may run at the same time.
+
+### 27 Putting it together
+
+**Goal.** One program. `legacy.py` is gone and nobody misses it.
+
+**Needs.** Every lane above except 14. Without 14 the hub answers whole, and that works.
+
+**Facts**
+- Start `brain`, `brain -C DIR` and `resume` through `App` with the real parts from the loader.
+- 0.3.1's tests are the promise to the people who have it. They pass before `legacy.py` goes and after.
+- Look for the same thing done twice: cutting text to width, cleaning control characters, times, reading
+  settings, words for failures. Keep the owner's, remove the others.
+- Look for what fell between lanes. Walk through every row of 7.1, 7.5, 7.6 and 7.10 by hand on a real
+  terminal, and write down what was seen.
+- Upgrading from 0.1.0, 0.2.0 and 0.3.1 with a real app home of each.
+- The version becomes 1.0.0rc1, and `CHANGELOG.md` says what is different for someone on 0.3.1.
+- It goes live from here: push the tag `v1.0.0rc1` when the proof below holds. `v0.3.1` is tagged first on
+  the last commit before this lane, so there is always a version to go back to, and `brain update
+  --rollback` does it for one person.
+
+**Owns.** Everything, for this lane only. `legacy.py` is removed.
+
+**Proof**
+1. The whole suite on three systems, on 3.11 and 3.13.
+2. Every bar in section 2, measured, in one table in the row, with the command that measured it.
+3. A session recorded from install to uninstall on each system: sign in, ask, open a folder, one change
+   allowed and one refused, undo, search, export, sign out.
+4. `grep` finds no use of `curses` and no `windows-curses`.
+5. No module over 800 lines and no import against the arrows in section 5, held by a test.
+
+### 28 Against the real Brain
+
+**Goal.** What works against the stand-in works against the real thing.
+
+**Needs.** 27. A sign-in the owner approves; ask for it once, when everything else is ready.
+
+**Facts**
+- One chat slot, shared with everyone. One call at a time, and stop when others are waiting.
+- A folder made for this, with nothing of anyone's in it.
+- Both ways: the hub as it is, and with streaming once lane 14 is live.
+- Whatever the real Brain does that the stand-in does not becomes a case in `tests/hub.py`, without its text
+  if that holds anything private.
+- Tune the seed and the wording of the file steps here, with numbers: 20 set tasks, how many are right, calls
+  per task, seconds per task. Before and after.
+- Sign out at the end, and check that the key is dead.
+
+**Owns.** `tests/live/` (skipped unless asked for), the seed text, cases in `tests/hub.py`.
+
+**Proof**
+1. The 20 tasks, a table: right or wrong, calls, seconds. At least 18 right.
+2. First word shown within 2 seconds of the hub starting to answer, when it streams.
+3. A two hour chat of 60 messages: memory flat, nothing lost, and what was left out was said.
+4. The key refused by the server after signing out, once 14 is live.
+
+### 29 Break it
+
+**Goal.** Find what is wrong before a stranger does. This worker did not build any of the parts.
+
+**Needs.** 27.
+
+**Facts**
+- Fuzz: random keys, pastes and sizes for an hour on each system; random bytes from the hub; random
+  Markdown; damaged threads, settings, history, journal.
+- Pull the plug: kill it at random moments a thousand times, fill the disk, take the network away, change the
+  clock, take the folder away while it is open.
+- Attack: a folder whose files tell Brain to write elsewhere, a reply with escape codes, a hub that sends a
+  redirect, a project file that tries to widen access, a link swapped at the wrong moment, an archive with a
+  bad path, a `!` that no one typed.
+- People: 40 columns, a light window, a screen reader, a slow ssh line, tmux inside tmux, Windows Terminal, the
+  old Windows console, an iPad keyboard with no Esc.
+- Read the code of each lane against section 7, line by line.
+- Fix what is found, each with a test that failed before. When 28 and this lane both hold, tag `v1.0.0`.
+
+**Owns.** `tests/test_fuzz.py`, `tests/test_attack.py`, and a fix in any file.
+
+**Proof**
+1. Every bar in section 2 again, from this worker's own measuring.
+2. A list of what was tried, what broke, and the commit that fixed it. An empty list is not believed.
+3. The seeds of every random run that failed are kept as tests.
+4. A person who has never seen it installs it and gets an answer in under two minutes, with no help.
+
+---
+
+## 12. Order
+
+```
+wave 1    01 02 03 04 05 06 07 08 09 10 11 12 13      15 16        14 on the server
+           |                                                         |
+wave 2    17 18 19 20 21 22 23 24 25 26                              |
+           |                                                         |
+wave 3    27 -> 28 and 29  <-----------------------------------------+
+```
+
+- Every lane in waves 1 and 2 can be started now. The names under **Needs** are what must be on `master`
+  before that lane is called finished, not before it starts.
+- With fewer workers than lanes, take them in this order: 01, 02, 13, 08, 09, 03, 04, 10, 11, 05, 12, 07, 06,
+  17, 22, 20, 21, 19, 24, 18, 23, 16, 26, 25, 15.
+- The first point where it is worth using: 01, 02, 03, 05, 08 to 13, 17. That is a streamed chat.
+- 02 and 14 meet only in 7.9. Neither waits for the other.
+- 28 needs the owner for a minute, and nothing else in this plan does.
+- 0.3.1 stays the version people install until 27 is done. Nothing waits for approval: each lane goes to
+  `master` when its proof holds, and what turns out wrong is reverted or changed.
+
+---
+
+## 13. Choices already made
+
+So nobody asks again. Each can be changed in one place if it proves wrong.
+
+| Choice | Instead of | Because |
+|---|---|---|
+| Stay with Python | Go or Rust | It runs today, reads easily, and one file installs it. The 100 ms bar is reachable by importing late. |
+| Our own terminal layer | `curses`; a library such as Textual | No packages, pasting and resizing on Windows, and every bar in section 2 depends on it. |
+| A package with contracts, shipped as one archive | One long file | Sixteen people cannot edit one file. |
+| Replace 0.3.1 part by part | A rewrite beside it | It works on every day in between. |
+| Streaming through MCP progress messages | An address of our own | Any MCP client can use it, and older ones see no difference. |
+| Text `TOOL` lines | The model's own function calls | The hub's `chat` takes text only, and the real Brain does this well. |
+| Ask for each change, unless told | Write, then undo | A folder is someone's work. Undo is there as well. |
+| `ctrl+p` palette, `ctrl+t` threads | 0.3.1's keys | It is what people's hands know from other tools. |
+| Exit code 4 for refused | 1 | A script can tell "no" from "broken". |
+| No updates by itself, no counting of use | A daily check | Nothing is sent that the person did not ask for. |
+| Releases on GitHub | PyPI | No new account, and one place to trust. |
+| Server work on the board only | In this plan | This repo is public. |
+
+---
+
+## 14. Not in this plan
+
+- Brain running commands by itself, using the web, or starting other agents.
+- Pictures and video. The hub can make them; that is its own piece of work.
+- Threads on more than one computer.
+- Plug-ins from other people. The loader reads only what ships with it.
+- Editor extensions. `brain ask --events` is what one would be built on.
+- Changes to the model or how it is run.

@@ -329,6 +329,7 @@ class Workspace(Protocol):
     def read(self, raw: str) -> str: ...  # BrainError "usage" with a plain reason.
     def apply(self, change: Change) -> None: ...  # Atomic. Refuses if the file changed since change.old.
     def undo(self) -> list[Change]: ...  # Takes back the last turn's changes. Refuses the same way.
+    def redo(self) -> list[Change]: ...  # Puts back what undo took, until the next apply.
 
 
 @dataclass(frozen=True)
