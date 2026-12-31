@@ -38,7 +38,7 @@ try:
 except ImportError:
     termios = None
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 USER_AGENT = "Density-Brain-CLI/" + VERSION
 
 # Printable ASCII, the ascii charset of the digital-rain pattern
@@ -110,6 +110,7 @@ BADGE = (
 HOME = Path.home()
 PROJECTS = HOME / "agentic" / "projects"
 LANDING = Path(__file__).resolve().parent
+LOCAL = re.compile(r"http://(localhost|127\.0\.0\.1)(:\d+)?(/|$)")  # Plain http only on this computer.
 MCP_URL = "https://mcp.densitylabs.tech/mcp"
 SEEDS = (
     (
@@ -142,6 +143,8 @@ PLAIN_SEED = (
     "You are Density Brain. Answer the person directly and plainly. "
     "No folder is open, so you cannot read or write files."
 )
+SLASH = ("close", "copy", "help", "login", "logout", "new", "open", "quit", "retry", "threads")
+NEW_LINE = "\\ enter" if os.name == "nt" else "^J"
 FIRST_TURN = 'Reply to the latest user message.'
 PROMPT_CAP = 8000  # The hub refuses a longer prompt.
 MAX_STEPS = 8
@@ -281,6 +284,20 @@ def load_density(path: Path, limit: int = MSG_CAP) -> list[dict]:
         if role in ("you", "brain", "seed") and text:
             rows.append({"role": role, "text": text})
     return rows[-limit:]
+
+
+def thread_folder(path: Path) -> Path | None:
+    """The folder last open in a thread, if it is still there."""
+    found = None
+    for line in read_tail(path).splitlines():
+        try:
+            rec = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(rec, dict) and rec.get("role") == "folder":
+            found = str(rec.get("text") or "")
+    folder = Path(found) if found else None
+    return folder if folder and folder.is_dir() else None
 
 
 def density_title(path: Path) -> str:
@@ -427,20 +444,12 @@ def tilde(path: Path) -> str:
     return "~" if str(rest) == "." else str(Path("~") / rest)
 
 
-def clip(text: str, width: int) -> str:
-    if len(text) <= width:
-        return text
-    if width < 1:
-        return ""
-    return text[:width]
-
-
 def load_mcp_url() -> str:
     """MCP door from the app home. Sign-in supplies the key."""
     mcp = load_config().get("mcp")
     url = str(mcp.get("url") or "").strip() if isinstance(mcp, dict) else ""
     url = url or MCP_URL
-    if not url.startswith("https://") or not url.endswith("/mcp"):
+    if not (url.startswith("https://") or LOCAL.match(url)) or not url.endswith("/mcp"):
         raise ValueError("bad mcp url")
     return url
 
@@ -613,14 +622,15 @@ def apply_tool(kind: str, arg: str, reply: str, folder: Path, approve=None) -> s
     if body is None:
         return "The reply had no file."
     try:
-        old = path.read_text(encoding="utf-8") if path.exists() else ""
+        raw = path.read_bytes() if path.exists() else b""
+        old = raw.decode("utf-8").replace("\r\n", "\n")
     except (OSError, UnicodeError):
         return "That file could not be read, so it was not replaced."
     if approve is None or not approve(arg, change_lines(old, body)):
         return REFUSED + arg + " was not written. Do not try it again. Say in words what you would change."
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body, encoding="utf-8")
+        path.write_text(body, encoding="utf-8", newline="\r\n" if b"\r\n" in raw else "\n")
     except OSError:
         return "That file could not be written."
     return "Wrote " + arg
@@ -752,7 +762,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def account_origin() -> str:
     raw = os.environ.get("BRAIN_ACCOUNT_ORIGIN", "https://densitysystems.tech").strip().rstrip("/")
-    if raw.startswith("https://") or re.match(r"http://(localhost|127\.0\.0\.1)(:\d+)?$", raw):
+    if raw.startswith("https://") or LOCAL.match(raw):
         return raw
     return "https://densitysystems.tech"
 
@@ -837,12 +847,18 @@ def save_device(key: str, last_used: str) -> None:
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
     os.chmod(directory, 0o700)
     payload = json.dumps({"key": key, "lastUsedAt": last_used}).encode()
-    fd = os.open(device_path(), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    # Swapped in whole: another thread or another brain may be reading it.
+    fresh = directory / f"cli-device.{os.getpid()}.{threading.get_ident()}.tmp"
+    fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, payload)
     finally:
         os.close(fd)
-    os.chmod(device_path(), 0o600)
+    try:
+        os.replace(fresh, device_path())
+    except OSError:
+        fresh.unlink(missing_ok=True)
+        raise
 
 
 def clear_device() -> None:
@@ -897,7 +913,9 @@ def account_request(
 def touch_device() -> str:
     """Slide the idle clock. Empty string means the stored key may be used."""
     record = read_device()
-    if record is None or device_idle(record["lastUsedAt"]):
+    if record is None:
+        return "sign in again"
+    if device_idle(record["lastUsedAt"]):
         clear_device()
         return "sign in again"
     status, _body = account_request(
@@ -1055,6 +1073,18 @@ def new_log_path() -> Path:
     return path
 
 
+def delete_thread(row: dict) -> bool:
+    try:
+        Path(row["path"]).unlink()
+    except OSError:
+        return False
+    return True
+
+
+def code_blocks(text: str) -> list[str]:
+    return [block.rstrip("\n") for block in re.findall(r"^\s*```[^\n]*\n(.*?)^\s*```", text, re.S | re.M)]
+
+
 def append_log(path: Path, role: str, text: str) -> None:
     line = json.dumps({"role": role, "text": text}, ensure_ascii=False) + "\n"
     fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
@@ -1066,6 +1096,9 @@ class Landing:
     def __init__(self, stdscr: curses.window, folder: Path | None = None, art: bool = True):
         self.scr = stdscr
         self.folder = folder
+        self.start_folder = folder  # From -C. It wins over the one a thread remembers.
+        self.saved_folder: Path | None = None
+        self.confirm_delete = ""
         self.art = art
         self.tick = 0
         self.buffer = ""
@@ -1426,6 +1459,10 @@ class Landing:
         dim = self.hint()
         if self.mode != "home":
             tip = "enter open    type to filter    esc back"
+            if self.mode == "threads":
+                tip = "enter open    ^X delete    type to filter    esc back"
+            if self.confirm_delete:
+                tip = "^X again deletes this thread for good. Any other key keeps it."
             self.put(rows - 1, max(0, (cols - len(tip)) // 2), tip, dim)
             return
         full = "^N new thread    ^R threads    ^P open folder    F1 help    ^Q quit"
@@ -1646,17 +1683,20 @@ class Landing:
             return
         if self.waiting:
             foot = "esc stop"
+        elif re.fullmatch(r"/[a-z]*", self.buffer):
+            names = [name for name in SLASH if name.startswith(self.buffer[1:])]
+            foot = "tab    " + "  ".join("/" + name for name in names) if names else "no such command"
         elif self.messages and self.messages[-1]["role"] == "error" and not self.buffer:
             foot = "enter try again    esc home    F1 help"
         else:
-            foot = "enter send    ^J new line    PgUp PgDn scroll    ^N new    ^R threads    F1 help"
+            foot = f"enter send    {NEW_LINE} new line    PgUp PgDn scroll    ^N new    ^R threads    F1 help"
             if cells(foot) > cols - 4:
-                foot = "enter send   ^J new line   F1 help"
+                foot = f"enter send   {NEW_LINE} new line   F1 help"
         self.put(rows - 1, 2, foot, dim)
 
     def paint_help(self, rows: int, cols: int) -> None:
         body = [
-            "enter   send              ^J      new line",
+            f"enter   send              {NEW_LINE:7} new line",
             "up down scroll, or move in a long message",
             "PgUp PgDn scroll          alt-up  last thing you sent",
             "^A ^E   start, end        ^W ^U   erase word, line",
@@ -1665,10 +1705,10 @@ class Landing:
             "^C      clear, then quit  ^Q      quit",
             "",
             "/open PATH  /close        give Brain a folder, or take it back",
-            "/copy                     copy the last reply",
+            "/copy  /copy code         copy the last reply, or just its code",
             "/retry                    ask the last question again",
             "/login  /logout           sign in, sign out of this device",
-            "/new  /threads  /help  /quit",
+            "/new  /threads  /help  /quit      tab completes these",
         ]
         self.paint_takeover(rows, cols, "Help", body, "any key closes this", set(range(8, 13)))
 
@@ -2015,6 +2055,7 @@ class Landing:
         self.view_start = 0
         self.chat_title = "New thread"
         self.log_path = None
+        self.saved_folder = None
         self.allow_all = False
         self._wrap_key = None
         self.list_from = "home"
@@ -2063,6 +2104,8 @@ class Landing:
         self.chat_title = item.get("title") or "Thread"
         self.list_from = "home"
         self.log_path = Path(item["path"])
+        self.folder = self.start_folder or thread_folder(self.log_path)
+        self.saved_folder = thread_folder(self.log_path)
         self.messages = load_density(self.log_path)
 
     def _append(self, role: str, text: str) -> None:
@@ -2076,6 +2119,9 @@ class Landing:
         try:
             if self.log_path is None:
                 self.log_path = new_log_path()
+            if self.folder != self.saved_folder:
+                append_log(self.log_path, "folder", str(self.folder or ""))
+                self.saved_folder = self.folder
             append_log(self.log_path, role, text)
         except OSError:
             self.message = "This thread could not be saved."
@@ -2172,8 +2218,13 @@ class Landing:
         else:
             self._begin_reply()
 
-    def copy_reply(self) -> None:
+    def copy_reply(self, code: bool = False) -> None:
         text = next((m["text"] for m in reversed(self.messages) if m["role"] == "brain"), "")
+        if code:
+            text = "\n\n".join(code_blocks(text))
+            if not text:
+                self.message = "The last reply has no code."
+                return
         if not text:
             self.message = "No reply to copy yet."
             return
@@ -2207,7 +2258,7 @@ class Landing:
             self.folder = None
             self.message = "Folder closed."
         elif name == "copy":
-            self.copy_reply()
+            self.copy_reply(arg == "code")
         elif name == "retry":
             self.retry()
         elif name == "login":
@@ -2261,6 +2312,31 @@ class Landing:
             self.launch(item["cwd"])
         else:
             self.open_folder(item["cwd"])
+
+    def complete(self) -> None:
+        """Tab: finish a / command, or a folder after /open."""
+        found = re.fullmatch(r"/open\s+(.*)", self.buffer)
+        if found:
+            raw = found.group(1)
+            base, _slash, part = raw.rpartition("/")
+            where = Path((base + "/") if _slash else ".").expanduser()
+            try:
+                names = sorted(p.name + "/" for p in where.iterdir() if p.is_dir() and p.name.startswith(part)
+                               and (part.startswith(".") or not p.name.startswith(".")))
+            except OSError:
+                names = []
+            head = "/open " + base + _slash
+        elif re.fullmatch(r"/[a-z]*", self.buffer):
+            head, part = "/", self.buffer[1:]
+            names = [name for name in SLASH if name.startswith(part)]
+        else:
+            return
+        if not names:
+            self.message = "Nothing matches."
+            return
+        shared = os.path.commonprefix(names)
+        self.set_buffer(head + shared + (" " if names == ["open"] else ""))
+        self.message = "" if len(names) == 1 else "  ".join(names[:12])
 
     def insert(self, text: str) -> None:
         self.buffer = self.buffer[:self.cursor] + text + self.buffer[self.cursor:]
@@ -2348,6 +2424,10 @@ class Landing:
 
     def on_key(self, key: int | str) -> bool:
         key = key_code(key)
+        if key == curses.KEY_RESIZE:
+            if os.name == "nt":
+                curses.resize_term(0, 0)
+            return True
         if key == 17:  # ^Q
             return False
         if key == 3:
@@ -2385,6 +2465,9 @@ class Landing:
             return True
         if key == 4 and not self.buffer:
             return False
+        if key == 9 and self.buffer.startswith("/"):
+            self.complete()
+            return True
         if not self.device_ready and (key == 9 or (not self.buffer and key in (curses.KEY_LEFT, curses.KEY_RIGHT))):
             self.home_focus = "type" if self.home_focus == "signin" else "signin"
             return True
@@ -2422,7 +2505,13 @@ class Landing:
             return True
         if key == 4 and not self.buffer:
             return False
+        if key == 9:
+            self.complete()
+            return True
         if key in (13, curses.KEY_ENTER) or (key == 10 and os.name == "nt"):
+            if self.buffer.endswith("\\") and self.cursor == len(self.buffer):
+                self.set_buffer(self.buffer[:-1] + "\n")
+                return True
             text = self.buffer.strip()
             if self.slash(text):
                 return True
@@ -2463,6 +2552,17 @@ class Landing:
 
     def on_list_key(self, key: int | str) -> bool:
         items = self.visible_items()
+        doomed, self.confirm_delete = self.confirm_delete, ""
+        if key == 24 and self.mode == "threads" and items:
+            item = items[self.selected]
+            if doomed != item["id"]:
+                self.confirm_delete = item["id"]
+            elif delete_thread(item):
+                self.items = [row for row in self.items if row is not item]
+                if self.log_path == Path(item["path"]):
+                    self._cancel_reply()
+                    self.messages, self.log_path, self.in_chat, self.list_from = [], None, False, "home"
+            return True
         if key in (14, curses.KEY_F2):
             self.start_chat()
             return True
@@ -2680,6 +2780,7 @@ def cmd_ask(args) -> int:
         return USAGE
     messages: list[dict] = []
     path = None
+    resumed = None
     if args.resume or args.thread:
         row = find_thread(args.thread or "last")
         if row is None:
@@ -2687,6 +2788,8 @@ def cmd_ask(args) -> int:
             return USAGE
         path = Path(row["path"])
         messages = load_density(path)
+        resumed = thread_folder(path)
+        folder = folder or resumed
     if touch_device():
         raise SignInNeeded("Not signed in.")
     messages.append({"role": "you", "text": text})
@@ -2714,10 +2817,19 @@ def cmd_ask(args) -> int:
     if not args.no_save:
         try:
             path = path or new_log_path()
+            if folder != resumed:
+                append_log(path, "folder", str(folder or ""))
             append_log(path, "you", text)
             append_log(path, "brain", reply)
         except OSError:
             complain("this thread could not be saved")
+    if args.code:
+        blocks = code_blocks(reply)
+        if not blocks:
+            complain("the reply has no code block")
+            print(reply, file=sys.stderr)
+            return FAILED
+        reply = "\n\n".join(blocks)
     if args.json:
         print(json.dumps({"thread": path.stem if path else None, "text": reply, "steps": steps}, ensure_ascii=False))
     else:
@@ -2793,7 +2905,10 @@ def cmd_status(args) -> int:
 
 
 def cmd_threads(args) -> int:
-    rows = thread_rows(limit=args.limit)
+    rows = thread_rows(limit=100_000 if args.ids else args.limit)
+    if args.ids:
+        print("\n".join(row["id"] for row in rows))
+        return OK
     if args.json:
         print(json.dumps([{k: row[k] for k in ("id", "when", "title")} for row in rows], ensure_ascii=False))
         return OK
@@ -2814,6 +2929,95 @@ def cmd_show(args) -> int:
         print(json.dumps({"id": row["id"], "title": row["title"], "messages": turns}, ensure_ascii=False))
         return OK
     print("\n\n".join(f"{turn['role']}: {turn['text']}" for turn in turns))
+    return OK
+
+
+def cmd_rm(args) -> int:
+    rows = []
+    for name in args.thread:
+        row = find_thread(name)
+        if row is None:
+            complain(f"no single thread matches {name}. Nothing was deleted")
+            return USAGE
+        rows.append(row)
+    if not args.yes:
+        if not sys.stdin.isatty():
+            complain("add --yes to delete without being asked")
+            return USAGE
+        for row in rows:
+            print(f"{row['id']}  {row['title']}")
+        if input(f"Delete {len(rows)} for good? [y/N] ").strip().lower() not in ("y", "yes"):
+            return FAILED
+    for row in rows:
+        if not delete_thread(row):
+            complain(f"could not delete {row['id']}")
+            return FAILED
+    return OK
+
+
+COMPLETIONS = {
+    "bash": """_brain() {{
+    local cur=${{COMP_WORDS[COMP_CWORD]}} prev=${{COMP_WORDS[COMP_CWORD-1]}} word cmd=""
+    case "$prev" in
+        -C|--folder) COMPREPLY=($(compgen -d -- "$cur")); return ;;
+        show|resume|rm|-t|--thread) COMPREPLY=($(compgen -W "last $(brain threads --ids 2>/dev/null)" -- "$cur")); return ;;
+        completion) COMPREPLY=($(compgen -W "bash zsh fish" -- "$cur")); return ;;
+    esac
+    for word in "${{COMP_WORDS[@]:1:COMP_CWORD-1}}"; do
+        case " {names} " in *" $word "*) cmd=$word; break ;; esac
+    done
+    case "$cmd" in
+{cases}
+        *) COMPREPLY=($(compgen -W "{names} {top}" -- "$cur")) ;;
+    esac
+}}
+complete -F _brain brain
+""",
+    "zsh": """#compdef brain
+autoload -U +X bashcompinit && bashcompinit
+""",
+    "fish": "complete -c brain -f\n",
+}
+
+
+def cmd_completion(args) -> int:
+    parser = build_parser()
+    subs = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    helps = {choice.dest: choice.help for choice in subs._choices_actions}
+
+    def flags(of: argparse.ArgumentParser) -> list[argparse.Action]:
+        return [a for a in of._actions if a.option_strings and a.help != argparse.SUPPRESS]
+
+    if args.shell in ("bash", "zsh"):
+        cases = "\n".join(
+            f"        {name}) COMPREPLY=($(compgen -W \"{' '.join(o for a in flags(sub) for o in a.option_strings)}\" -- \"$cur\")) ;;"
+            for name, sub in subs.choices.items()
+        )
+        body = COMPLETIONS["bash"].format(
+            names=" ".join(subs.choices), cases=cases, top=" ".join(o for a in flags(parser) for o in a.option_strings))
+        print((COMPLETIONS["zsh"] if args.shell == "zsh" else "") + body, end="")
+        return OK
+    lines = [COMPLETIONS["fish"].rstrip()]
+
+    def quoted(text: str) -> str:
+        return "'" + text.replace("\\", "\\\\").replace("'", "\\'") + "'"
+
+    def fish(action: argparse.Action, when: str) -> str:
+        parts = [f"complete -c brain -n {quoted(when)}"]
+        parts += [("-l " if o.startswith("--") else "-s ") + o.lstrip("-") for o in action.option_strings]
+        if action.metavar == "DIR":
+            parts.append("-x -a '(__fish_complete_directories)'")
+        elif action.nargs is None:
+            parts.append("-x")
+        return " ".join(parts + ["-d " + quoted(action.help or "")])
+
+    for name, sub in subs.choices.items():
+        lines.append(f"complete -c brain -n __fish_use_subcommand -a {name} -d {quoted(helps[name] or '')}")
+        lines += [fish(action, "__fish_seen_subcommand_from " + name) for action in flags(sub)]
+    lines += [fish(action, "__fish_use_subcommand") for action in flags(parser)]
+    lines.append("complete -c brain -n '__fish_seen_subcommand_from show resume rm' -a 'last (brain threads --ids)'")
+    lines.append("complete -c brain -n '__fish_seen_subcommand_from completion' -a 'bash zsh fish'")
+    print("\n".join(lines))
     return OK
 
 
@@ -2889,6 +3093,7 @@ def build_parser() -> argparse.ArgumentParser:
     which.add_argument("-c", "--continue", dest="resume", action="store_true", help="continue the last thread")
     which.add_argument("-t", "--thread", metavar="ID", help="continue this thread")
     ask.add_argument("--no-save", action="store_true", help="keep no thread on this computer")
+    ask.add_argument("--code", action="store_true", help="print only the code from the answer")
     ask.add_argument("--json", action="store_true", help="print JSON")
 
     login = add("login", cmd_login, "sign in on this device with an 8-digit code")
@@ -2899,6 +3104,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--json", action="store_true", help="print JSON")
     threads = add("threads", cmd_threads, "list threads, newest first")
     threads.add_argument("-n", "--limit", type=int, default=20, metavar="N", help="how many (20)")
+    threads.add_argument("--ids", action="store_true", help="print only the ids, all of them")
     threads.add_argument("--json", action="store_true", help="print JSON")
     show = add("show", cmd_show, "print a thread")
     show.add_argument("thread", nargs="?", default="last", help='an id, the start of one, or "last"')
@@ -2906,6 +3112,11 @@ def build_parser() -> argparse.ArgumentParser:
     resume = add("resume", run_screen, "open a thread on the screen")
     resume.add_argument("thread", nargs="?", default="last", help='an id, the start of one, or "last"')
     folder_flag(resume)
+    gone = add("rm", cmd_rm, "delete threads from this computer")
+    gone.add_argument("thread", nargs="+", help='an id, the start of one, or "last"')
+    gone.add_argument("-y", "--yes", action="store_true", help="do not ask")
+    done = add("completion", cmd_completion, "print shell completion for bash, zsh or fish")
+    done.add_argument("shell", choices=("bash", "zsh", "fish"))
     return parser
 
 

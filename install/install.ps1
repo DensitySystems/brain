@@ -1,5 +1,19 @@
 # Install Density Brain CLI for the current user.
+param([switch]$Uninstall)
 $ErrorActionPreference = "Stop"
+
+$Dest = Join-Path $env:LOCALAPPDATA "Brain"
+$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if (-not $UserPath) { $UserPath = "" }
+$Parts = @($UserPath -split ";" | Where-Object { $_ -and ($_ -ne $Dest) })
+if ($Uninstall) {
+    foreach ($name in @("brain", "brain.cmd")) {
+        Remove-Item (Join-Path $Dest $name) -Force -ErrorAction SilentlyContinue
+    }
+    [Environment]::SetEnvironmentVariable("Path", ($Parts -join ";"), "User")
+    Write-Output "Removed. Threads and the sign-in are still in ~\.config\brain."
+    exit 0
+}
 
 $Here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $Src = $Here
@@ -35,7 +49,6 @@ if ($LASTEXITCODE -ne 0) {
     Write-Warning "The window library could not be installed. brain ask and the other commands work; the screen does not."
 }
 
-$Dest = Join-Path $env:LOCALAPPDATA "Brain"
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 Copy-Item (Join-Path $Src "brain") (Join-Path $Dest "brain") -Force
 
@@ -47,9 +60,6 @@ $Cmd = @"
 "@
 Set-Content -Path (Join-Path $Dest "brain.cmd") -Value $Cmd -Encoding ascii
 
-$UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-if (-not $UserPath) { $UserPath = "" }
-$Parts = $UserPath -split ";" | Where-Object { $_ -and ($_ -ne $Dest) }
 $NewPath = (@($Dest) + $Parts) -join ";"
 [Environment]::SetEnvironmentVariable("Path", $NewPath, "User")
 

@@ -2,6 +2,16 @@
 # Install Density Brain CLI for the current user.
 set -eu
 
+prefix=${PREFIX:-"$HOME/.local"}
+lib="$prefix/lib/brain"
+bindir="$prefix/bin"
+if [ "${1:-}" = "--uninstall" ]; then
+    rm -f "$bindir/brain" "$lib/brain"
+    rmdir "$lib" 2>/dev/null || true
+    echo "Removed. Threads and the sign-in are still in ~/.config/brain."
+    exit 0
+fi
+
 here=$(CDPATH= cd -- "$(dirname "$0")" && pwd)
 if [ -f "$here/brain" ]; then
     src=$here
@@ -25,9 +35,6 @@ if [ -z "$python" ]; then
     exit 1
 fi
 
-prefix=${PREFIX:-"$HOME/.local"}
-lib="$prefix/lib/brain"
-bindir="$prefix/bin"
 mkdir -p "$lib" "$bindir"
 cp "$src/brain" "$lib/brain"
 chmod 755 "$lib/brain"

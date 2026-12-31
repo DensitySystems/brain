@@ -1,6 +1,6 @@
 # Density Brain CLI
 
-Version 0.2.0.
+Version 0.3.0.
 
 Copyright 2026 Density Systems. Licensed under the [Apache License, Version 2.0](LICENSE).
 
@@ -36,6 +36,8 @@ brain -C ~/site                       # with a folder; Brain asks before it chan
 brain login                           # sign in with an 8-digit code
 brain ask "what is a mutex?"          # one answer, then exit
 git diff | brain ask "review this"
+brain ask --code "a bash loop" > x.sh # only the code
+eval "$(brain completion bash)"       # tab completion; also zsh and fish
 ```
 
-`brain --help` lists the rest. F1 lists the keys.
+`brain --help` lists the rest. F1 lists the keys. To remove it, run the installer with `--uninstall` (Windows: `-Uninstall`).
