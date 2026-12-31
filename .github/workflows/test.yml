@@ -14,8 +14,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python }}
       - name: Install brain
@@ -40,4 +40,5 @@ jobs:
           python -m pip install pyte pywinpty windows-curses
           exit 0
       - run: python -B tests/test_commands.py
-      - run: python -B tests/test_screen.py
+      - if: ${{ !cancelled() }}
+        run: python -B tests/test_screen.py

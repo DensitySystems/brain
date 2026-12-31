@@ -2946,7 +2946,12 @@ def cmd_rm(args) -> int:
             return USAGE
         for row in rows:
             print(f"{row['id']}  {row['title']}")
-        if input(f"Delete {len(rows)} for good? [y/N] ").strip().lower() not in ("y", "yes"):
+        try:
+            answer = input(f"Delete {len(rows)} for good? [y/N] ")
+        except EOFError:  # Windows calls its null device a terminal.
+            complain("add --yes to delete without being asked")
+            return USAGE
+        if answer.strip().lower() not in ("y", "yes"):
             return FAILED
     for row in rows:
         if not delete_thread(row):
