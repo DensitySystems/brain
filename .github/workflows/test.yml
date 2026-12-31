@@ -39,6 +39,4 @@ jobs:
           if (Test-Path "$env:LOCALAPPDATA\Brain\brain.cmd") { exit 1 }
           python -m pip install pyte pywinpty windows-curses
           exit 0
-      - run: python -W ignore -B tests/test_commands.py
-      - if: ${{ !cancelled() }}
-        run: python -W ignore -B tests/test_screen.py
+      - run: python -W ignore -B -m unittest discover -s tests
