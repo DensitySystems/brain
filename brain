@@ -815,10 +815,15 @@ def device_idle(last_used: str, now: datetime.datetime | None = None) -> bool:
 
 
 def read_device() -> dict | None:
-    try:
-        data = json.loads(device_path().read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError, UnicodeError):
-        return None
+    data = None
+    for _ in range(50):
+        try:
+            data = json.loads(device_path().read_text(encoding="utf-8"))
+            break
+        except PermissionError:  # Windows, while another brain swaps the file in.
+            time.sleep(0.02)
+        except (OSError, json.JSONDecodeError, UnicodeError):
+            return None
     if not isinstance(data, dict):
         return None
     key = data.get("key")
