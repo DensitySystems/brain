@@ -1114,6 +1114,7 @@ class Landing:
         self.help_from = "home"
         self.in_chat = False
         self.quitting = False
+        self.broke_at = 0.0
         self.device_ready = device_locally_live()
         self.home_focus = "type" if self.device_ready else "signin"
         self.sign_choice = 0
@@ -1172,7 +1173,9 @@ class Landing:
             pass
         if hasattr(curses, "set_escdelay"):
             curses.set_escdelay(25)
-        if os.name != "nt":
+        if os.name == "nt":
+            curses.raw()  # ^C comes as a key. Otherwise Windows also interrupts the program.
+        else:
             curses.nonl()  # Enter is 13, so a pasted or typed ^J can be a new line.
             sys.stdout.write("\033[?2004h")
             sys.stdout.flush()
@@ -2397,6 +2400,10 @@ class Landing:
 
     def on_break(self) -> bool:
         """^C stops a reply, then clears the line, then quits."""
+        now = time.monotonic()
+        if now - self.broke_at < 0.1:  # One press, reported twice.
+            return True
+        self.broke_at = now
         if self.mode in ("auth", "signin", "key"):
             self.auth_intent = None
             self.cancel_auth()
