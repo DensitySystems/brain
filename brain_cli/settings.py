@@ -333,7 +333,7 @@ class Settings:
         try:
             data = tomllib.loads(text)
         except tomllib.TOMLDecodeError as error:
-            raise BrainError("config", f"{path.name} is broken on line {error.lineno}.") from None
+            raise BrainError("config", f"{path.name} is broken on line {_toml_line(error)}.") from None
         if not isinstance(data, dict):
             raise BrainError("config", f"{path.name} is broken on line 1.")
         return data
@@ -351,7 +351,7 @@ class Settings:
             except UnicodeDecodeError:
                 raise BrainError("config", f"{path.name} is not valid text.") from None
             except tomllib.TOMLDecodeError as error:
-                raise BrainError("config", f"{path.name} is broken on line {error.lineno}.") from None
+                raise BrainError("config", f"{path.name} is broken on line {_toml_line(error)}.") from None
         else:
             text = ""
         try:
@@ -361,6 +361,15 @@ class Settings:
         if path.exists() and updated == text:
             return
         _atomic(path, updated)
+
+
+def _toml_line(error: tomllib.TOMLDecodeError) -> int:
+    """3.11 and 3.13 put the line in the message. 3.14 and later set lineno."""
+    line = getattr(error, "lineno", None)
+    if isinstance(line, int):
+        return line
+    found = re.search(r"line (\d+)", str(error))
+    return int(found.group(1)) if found else 1
 
 
 def _flatten(node: dict[str, Any], prefix: str = "") -> dict[str, Any]:
