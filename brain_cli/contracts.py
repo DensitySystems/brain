@@ -338,7 +338,13 @@ class Tool:
     run: Callable[[ToolCall, Workspace], ToolResult]
 
 
-Answer = Literal["yes", "no", "always"]
+Answer = Literal["yes", "no", "always"]  # "always" turns the mode to "write" for this thread.
+Mode = Literal["ask", "write", "read-only"]  # How changes are allowed. The setting changes.mode.
+
+
+def settled(mode: Mode) -> Answer | None:
+    """The answer when nobody needs asking. None means ask the person."""
+    return {"write": "yes", "read-only": "no"}.get(mode)  # type: ignore[return-value]
 
 
 # --------------------------------------------------------------------- turns
@@ -372,6 +378,15 @@ class ResetEvent:
 
 
 @dataclass(frozen=True)
+class PromptEvent:
+    """Sent before each call to the hub, so the person can see what Brain was given."""
+
+    used: int  # Characters.
+    limit: int
+    left_out: int = 0  # Earlier messages that did not fit.
+
+
+@dataclass(frozen=True)
 class DoneEvent:
     reply: Reply
 
@@ -381,7 +396,7 @@ class FailedEvent:
     error: BrainError
 
 
-TurnEvent = TextEvent | StepEvent | ChangeEvent | StatusEvent | ResetEvent | DoneEvent | FailedEvent
+TurnEvent = TextEvent | StepEvent | ChangeEvent | StatusEvent | ResetEvent | PromptEvent | DoneEvent | FailedEvent
 
 
 class Turns(Protocol):
@@ -476,6 +491,17 @@ class Screen(Protocol):
     def hints(self, app: App) -> list[tuple[str, str]]: ...  # [("enter", "send")] for the bottom line.
 
 
+@dataclass
+class Live:
+    """The turn under way, as a screen draws it. The app keeps it up to date."""
+
+    text: str = ""  # The answer so far.
+    steps: list[Message] = field(default_factory=list)  # Moves into the thread, in memory, when the turn ends.
+    status: str = ""
+    started: float = 0.0  # time.monotonic()
+    prompt: PromptEvent | None = None
+
+
 class App(Protocol):
     """What screens and slash commands may do. Everything runs on one thread."""
 
@@ -484,12 +510,18 @@ class App(Protocol):
     workspace: Workspace | None
     draft: Any  # ui/editor.py's Editor.
     busy: bool  # A turn is running.
+    live: Live | None  # Set while busy.
+    queue: list[str]  # Sent during the turn, oldest first. Screens read it; unqueue() takes from it.
+    mode: Mode  # For the open thread. Starts as changes.mode.
     message: str  # The bottom line, until the next key.
 
     def push(self, screen: str, **kwargs: Any) -> None: ...
     def pop(self) -> None: ...
     def quit(self, code: int = 0) -> None: ...
     def send(self, text: str) -> None: ...  # Queued when busy.
+    def unqueue(self) -> str: ...  # Takes back the newest. "" when there is none.
+    def add(self, message: Message) -> None: ...  # Into the thread and its file, without asking Brain.
+    def answer(self, answer: Answer) -> None: ...  # To the change on screen. The "approve" screen calls it.
     def stop(self) -> None: ...
     def retry(self) -> None: ...
     def open_thread(self, thread: Thread) -> None: ...

@@ -7,8 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from .contracts import (
-    Answer, BrainError, Cancel, Canvas, Change, Context, DoneEvent, FailedEvent, InputEvent, Key, Message,
-    Reply, SignOut, TextEvent, Thread,
+    Answer, BrainError, Cancel, Canvas, Change, Context, DoneEvent, FailedEvent, InputEvent, Key, Live, Message,
+    Mode, Reply, SignOut, TextEvent, Thread,
 )
 
 
@@ -220,6 +220,9 @@ class FakeApp:
         self.workspace: Any = None
         self.draft: Any = None
         self.busy = False
+        self.live: Live | None = None
+        self.queue: list[str] = []
+        self.mode: Mode = "ask"
         self.message = ""
         self.calls: list[tuple[str, Any]] = []
 
@@ -234,6 +237,16 @@ class FakeApp:
 
     def send(self, text: str) -> None:
         self.calls.append(("send", text))
+
+    def unqueue(self) -> str:
+        return self.queue.pop() if self.queue else ""
+
+    def add(self, message: Message) -> None:
+        self.context.store.append(self.thread, message)
+        self.calls.append(("add", message))
+
+    def answer(self, answer: Answer) -> None:
+        self.calls.append(("answer", answer))
 
     def stop(self) -> None:
         self.calls.append(("stop", None))

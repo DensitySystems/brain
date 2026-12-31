@@ -564,7 +564,9 @@ stand-in add it in their own test through `Hub.routes`, a dict from path to a fu
   lists it. Carry those cases over as tests.
 - What goes in, in order of worth: the seed, the project's notes, the latest message whole, attached
   files, this turn's steps with the newest whole, earlier messages newest first, the file list.
-- When something is left out, `Prompt.left_out` says how many messages, so the screen can say so.
+- When something is left out, `Prompt.left_out` says how many messages. A `PromptEvent` before each call
+  carries it to the screen.
+- A `note` message, such as the output of a `!` command, is given to Brain as something the person showed it.
 - Project notes: `BRAIN.md` in the open folder, 1,200 characters at most, shown to the person the
   first time a folder with one is opened. It is text from a folder, so it informs Brain and
   changes no setting.
@@ -835,6 +837,10 @@ terminal back clean.
 - Redraw when something changed, not on a clock. `tick` is for the few things that move.
 - A turn runs on its own thread and posts events. Text can come faster than frames; draw at most 60
   times a second and join what came between.
+- `App.live` is the turn as a screen draws it. When the turn ends its steps go into the thread in memory,
+  so they can still be unfolded, and only the answer goes on disk.
+- A change to approve: `settled(app.mode)` first. When it says nothing, push the screen `approve` with
+  `change=`, and wait for `App.answer`. A stopped turn answers no.
 - Messages sent during a turn wait in line. They can be seen, taken back with Up, and go one at a time.
 - Quitting during a turn stops it and keeps what was already said, marked as stopped.
 - A screen that raises is popped, a report is written, and the app goes on.

@@ -5,7 +5,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from brain_cli.contracts import (  # noqa: E402
-    BrainError, Cancel, Canvas, DoneEvent, FailedEvent, Key, Message, Store, Style, TextEvent, cells, clean,
+    App, BrainError, Cancel, Canvas, DoneEvent, FailedEvent, Key, Message, Store, Style, TextEvent, cells, clean,
+    settled,
 )
 from brain_cli.testing import FakeApp, FakeStore, FakeTerminal, fake_context, show  # noqa: E402
 
@@ -66,6 +67,13 @@ class Contracts(unittest.TestCase):
         self.assertEqual([str(term.read(0)) for _ in range(3)], ["a", "space", "enter"])
         store: Store = FakeStore()
         self.assertEqual(store.list(), [])
+
+    def test_the_fake_app_has_all_of_the_app(self) -> None:
+        app = FakeApp()
+        methods = [name for name in vars(App) if not name.startswith("_")]
+        for name in [*App.__annotations__, *methods]:
+            self.assertTrue(hasattr(app, name), name)
+        self.assertEqual([settled("ask"), settled("write"), settled("read-only")], [None, "yes", "no"])
 
 
 if __name__ == "__main__":
