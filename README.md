@@ -1,6 +1,6 @@
 # Density Brain CLI
 
-Version 0.3.1.
+Version 0.3.2.
 
 Copyright 2026 Density Systems. Licensed under the [Apache License, Version 2.0](LICENSE).
 
@@ -34,6 +34,7 @@ The command is `%LOCALAPPDATA%\Brain\brain.cmd`. That folder is added to your us
 brain                                 # the screen
 brain -C ~/site                       # with a folder; Brain asks before it changes a file
 brain login                           # sign in with an 8-digit code
+brain check                           # Account Centre and the hub, and why a path failed
 brain ask "what is a mutex?"          # one answer, then exit
 git diff | brain ask "review this"
 brain ask --code "a bash loop" > x.sh # only the code
@@ -41,3 +42,5 @@ eval "$(brain completion bash)"       # tab completion; also zsh and fish
 ```
 
 `brain --help` lists the rest. F1 lists the keys. To remove it, run the installer with `--uninstall` (Windows: `-Uninstall`).
+
+If sign-in cannot connect, the screen names the reason: name not found, certificate not trusted, connection refused or blocked, or timed out. `brain check` prints one line for Account Centre and one line for the hub. It sends no key and no code. Certificate checking stays on, including the hostname. The program also trusts the public ISRG Root X1 certificate, so a machine whose store does not have that root can still check the site.

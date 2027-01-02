@@ -20,12 +20,13 @@ from collections.abc import Callable
 from typing import Any, NoReturn
 
 from brain_cli.contracts import BrainError, Cancel, Reply, Setting, clean
+from brain_cli.trust import client_context, reach_reason
 
 from .frame import Response
 from .sse import Parser
 
 PUBLIC_HUB = "https://mcp.densitylabs.tech/mcp"
-USER_AGENT = "Density-Brain-CLI/0.3.1"
+USER_AGENT = "Density-Brain-CLI/0.3.2"
 STREAM_IDLE = 30.0
 POLL = 0.05
 _LOCAL = {"localhost", "127.0.0.1", "::1"}
@@ -94,8 +95,9 @@ def _protocol(message: str | None = None) -> BrainError:
     )
 
 
-def _offline() -> BrainError:
-    return BrainError("offline", "Could not reach the hub.", "Check your connection.", retry=True)
+def _offline(exc: BaseException | None = None) -> BrainError:
+    reason = reach_reason(exc) if exc is not None else "Connection refused or blocked."
+    return BrainError("offline", f"{reason} Could not reach the hub.", "Check your connection.", retry=True)
 
 
 def _from_status(code: int) -> BrainError:
@@ -418,7 +420,7 @@ class Client:
         timeout = self.timeout
         try:
             if parsed.scheme == "https":
-                context = ssl.create_default_context()
+                context = client_context()
                 if proxy:
                     conn: http.client.HTTPConnection = http.client.HTTPSConnection(
                         proxy[0], proxy[1], timeout=timeout, context=context,
@@ -433,8 +435,8 @@ class Client:
             else:
                 conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout)
             conn.connect()
-        except ssl.SSLError:
-            raise _offline() from None
+        except ssl.SSLError as exc:
+            raise _offline(exc) from None
         except OSError as exc:
             raise self._io(exc) from None
         sock = conn.sock
@@ -486,8 +488,8 @@ class Client:
         if self._cancel is not None and self._cancel.cancelled:
             return BrainError("refused", "Stopped.")
         if isinstance(exc, (TimeoutError, socket.timeout)):
-            return _timeout_error(self.timeout)
-        return _offline()
+            return BrainError("timeout", "Timed out. Could not reach the hub.", "Try again.", retry=True)
+        return _offline(exc)
 
     def _drop(self) -> None:
         conn, self._conn = self._conn, None

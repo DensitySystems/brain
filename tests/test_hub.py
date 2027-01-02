@@ -322,12 +322,14 @@ class Failures(HubCase):
         with self.assertRaises(BrainError) as caught:
             refused.chat("q", Cancel(), lambda _text: None)
         self.assertEqual(caught.exception.code, "offline")
+        self.assertIn("Connection refused or blocked.", caught.exception.message)
         self.assertNotIn(KEY, caught.exception.message)
         missing = Client("https://no-such-brain-hub.invalid/mcp", KEY, timeout=2)
         self.addCleanup(missing.close)
         with self.assertRaises(BrainError) as caught:
             missing.chat("q", Cancel(), lambda _text: None)
         self.assertEqual(caught.exception.code, "offline")
+        self.assertIn("Name not found.", caught.exception.message)
         directory = tempfile.mkdtemp()
         cert = str(Path(directory) / "cert.pem")
         key = str(Path(directory) / "key.pem")
@@ -346,8 +348,18 @@ class Failures(HubCase):
         with self.assertRaises(BrainError) as caught:
             bare.chat("q", Cancel(), lambda _text: None)
         self.assertEqual(caught.exception.code, "offline")
+        self.assertIn("Certificate not trusted.", caught.exception.message)
         self.assertNotIn(KEY, str(caught.exception))
+        previous = os.environ.get("SSL_CERT_FILE")
         os.environ["SSL_CERT_FILE"] = cert
+
+        def restore_cert() -> None:
+            if previous is None:
+                os.environ.pop("SSL_CERT_FILE", None)
+            else:
+                os.environ["SSL_CERT_FILE"] = previous
+
+        self.addCleanup(restore_cert)
         pieces: list[str] = []
         trusted = Client(tls.url + "/mcp", KEY, timeout=2)
         self.addCleanup(trusted.close)

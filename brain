@@ -20,6 +20,7 @@ import math
 import os
 import re
 import shutil
+import socket
 import sys
 import threading
 import time
@@ -28,6 +29,9 @@ import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlsplit
+
+from brain_cli.trust import client_context, reach_reason, reach_sentence
 
 try:
     import curses
@@ -38,7 +42,7 @@ try:
 except ImportError:
     termios = None
 
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 USER_AGENT = "Density-Brain-CLI/" + VERSION
 
 # Printable ASCII, the ascii charset of the digital-rain pattern
@@ -676,14 +680,13 @@ def mcp_text(message: dict) -> str:
     return raw
 
 
-def mcp_chat(url: str, key: str, prompt: str) -> str:
+def mcp_chat(url: str, key: str, prompt: str, timeout: float = 150) -> str:
     body = json.dumps({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
         "params": {"name": "chat", "arguments": {"prompt": prompt}},
     }).encode()
-    opener = urllib.request.build_opener(_NoRedirect)
     req = urllib.request.Request(
         url,
         data=body,
@@ -695,8 +698,9 @@ def mcp_chat(url: str, key: str, prompt: str) -> str:
             "User-Agent": USER_AGENT,
         },
     )
+    opener = _url_opener()
     try:
-        with opener.open(req, timeout=150) as resp:
+        with opener.open(req, timeout=timeout) as resp:
             message = json.loads(resp.read().decode())
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
@@ -707,13 +711,12 @@ def mcp_chat(url: str, key: str, prompt: str) -> str:
             raise BrainError(f"Brain is down right now ({exc.code}).") from None
         raise BrainError(f"The hub answered with an error ({exc.code}).") from None
     except TimeoutError:
-        raise BrainError("Brain took longer than 150 seconds.") from None
+        shown = int(timeout) if float(timeout).is_integer() else timeout
+        raise BrainError(f"Timed out. Brain took longer than {shown} seconds.") from None
     except ValueError:
         raise BrainError("The hub sent an answer this version cannot read.") from None
     except OSError as exc:
-        if isinstance(getattr(exc, "reason", None), TimeoutError):
-            raise BrainError("The hub did not pick up in time.") from None
-        raise BrainError("Could not reach the hub. Check your connection.") from None
+        raise BrainError(reach_sentence("the hub", exc=exc)) from None
     return mcp_text(message)
 
 
@@ -876,6 +879,40 @@ def clear_device() -> None:
         pass
 
 
+def _url_opener() -> urllib.request.OpenerDirector:
+    """Redirects stay off. Certificate and hostname checks stay on."""
+    return urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=client_context()))
+
+
+def path_result(url: str, timeout: float = 4.0) -> str:
+    """Empty when the path opens. A plain reason otherwise. No key and no code are sent."""
+    parts = urlsplit((url or "").strip())
+    host = parts.hostname or ""
+    if not host:
+        return "Name not found."
+    if parts.scheme == "https":
+        port = parts.port or 443
+    elif parts.scheme == "http":
+        port = parts.port or 80
+    else:
+        return "Connection refused or blocked."
+    sock: socket.socket | None = None
+    try:
+        sock = socket.create_connection((host, port), timeout)
+        if parts.scheme == "https":
+            tls = client_context().wrap_socket(sock, server_hostname=host)
+            sock = tls
+        return ""
+    except OSError as exc:
+        return reach_reason(exc)
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
 def _short_error(body: dict, fallback: str) -> str:
     error = body.get("error")
     if isinstance(error, str) and error and len(error) < 80 and "\n" not in error:
@@ -901,7 +938,7 @@ def account_request(
             **(headers or {}),
         },
     )
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = _url_opener()
     try:
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read(8192)
@@ -909,8 +946,8 @@ def account_request(
     except urllib.error.HTTPError as exc:
         raw = exc.read(8192)
         status = exc.code
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return 0, {}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, {"error": reach_reason(exc)}
     try:
         body = json.loads(raw.decode("utf-8", errors="replace") or "{}")
     except json.JSONDecodeError:
@@ -974,7 +1011,7 @@ def store_key(body: dict) -> str:
 def key_sign_in(client_id: str, api_key: str) -> str:
     status, body = exchange_api_key(client_id, api_key)
     if status == 0:
-        return "Could not reach Account Centre. Check your connection."
+        return reach_sentence("Account Centre", body)
     if status == 404:
         return "Account Centre does not have this sign-in yet."
     if status != 200:
@@ -992,7 +1029,7 @@ def code_sign_in(show_code, live=lambda: True) -> str:
         if status != 409 or not live():
             break
     if status == 0:
-        return "Could not reach Account Centre. Check your connection."
+        return reach_sentence("Account Centre", body)
     if status == 404:
         return "Account Centre does not have this sign-in yet."
     code = body.get("userCode")
@@ -2888,12 +2925,14 @@ def cmd_status(args) -> int:
     record = read_device()
     code = 0
     if record and not device_idle(record["lastUsedAt"]):
-        code, _body = account_request(
+        code, body = account_request(
             "/api/cli/device/use", headers={"Authorization": "Bearer " + record["key"]}
         )
-        state = {200: "signed in", 401: "sign-in expired", 403: "sign-in expired", 0: "cannot reach Account Centre"}.get(
-            code, f"Account Centre error {code}"
-        )
+        state = {200: "signed in", 401: "sign-in expired", 403: "sign-in expired"}.get(code)
+        if state is None and code == 0:
+            state = reach_sentence("Account Centre", body)
+        elif state is None:
+            state = f"Account Centre error {code}"
     else:
         state = "not signed in"
     info = {
@@ -2912,6 +2951,20 @@ def cmd_status(args) -> int:
     if state == "signed in":
         return OK
     return SIGNED_OUT if state in ("not signed in", "sign-in expired") else FAILED
+
+
+def cmd_check(_args) -> int:
+    """Each path, in plain words. The key and the sign-in code are not printed or sent."""
+    account = path_result(account_origin())
+    try:
+        hub_url = load_mcp_url()
+    except (OSError, ValueError):
+        hub = "Connection refused or blocked."
+    else:
+        hub = path_result(hub_url)
+    print(f"Account Centre: {account or 'ok'}")
+    print(f"hub: {hub or 'ok'}")
+    return OK if account == "" and hub == "" else FAILED
 
 
 def cmd_threads(args) -> int:
@@ -3117,6 +3170,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("logout", cmd_logout, "remove the sign-in from this device")
     add("status", cmd_status, "show the sign-in, the hub and where files are kept").add_argument(
         "--json", action="store_true", help="print JSON")
+    add("check", cmd_check, "check the path to Account Centre and the hub")
     threads = add("threads", cmd_threads, "list threads, newest first")
     threads.add_argument("-n", "--limit", type=int, default=20, metavar="N", help="how many (20)")
     threads.add_argument("--ids", action="store_true", help="print only the ids, all of them")

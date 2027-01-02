@@ -19,6 +19,7 @@ from urllib.parse import urlsplit
 
 from .contracts import BrainError, Cancel, Setting, SignOut
 from .keystore import KEY_RE, Keystore
+from .trust import client_context, reach_reason, reach_sentence
 
 PUBLIC = "https://densitysystems.tech"
 PAGE = "/account-centre?section=secrets"
@@ -191,7 +192,7 @@ class DeviceAuth:
             "/api/cli/device/key", {"clientId": CLIENT, "apiKey": api_key}, None, 12, Cancel(),
         )
         if status == 0:
-            raise BrainError("offline", "Could not reach Account Centre.", "Check your connection.")
+            raise BrainError("offline", reach_sentence("Account Centre", body), "Check your connection.")
         if status == 404:
             raise BrainError("down", "Account Centre does not have this sign-in yet.", "Try again later.")
         if status != 200:
@@ -231,9 +232,7 @@ class DeviceAuth:
                 if status != 409:
                     break
             if status == 0:
-                if not self.clock.wait(5, cancel):
-                    raise BrainError("refused", "Stopped.")
-                continue
+                raise BrainError("offline", reach_sentence("Account Centre", body), "Check your connection.")
             if status == 404:
                 raise BrainError("down", "Account Centre does not have this sign-in yet.", "Try again later.")
             code = body.get("userCode")
@@ -246,7 +245,7 @@ class DeviceAuth:
             return secret, self.clock.now() + window, f"{code[:4]} {code[4:]}"
         if cancel.cancelled:
             raise BrainError("refused", "Stopped.")
-        raise BrainError("offline", "Could not reach Account Centre.", "Check your connection.")
+        raise BrainError("offline", reach_sentence("Account Centre", body), "Check your connection.")
 
     def _tell(self, show: Callable[[str, str], None], code: str, url: str, deadline: float, previous: int) -> int:
         left = deadline - self.clock.now()
@@ -298,8 +297,8 @@ class DeviceAuth:
                 status, body = _http(self.origin, path, payload, headers, timeout, self.version)
         except BrainError as exc:
             raise BrainError(exc.code, self._scrub(exc.message), self._scrub(exc.hint)) from None
-        except OSError:
-            return 0, {}
+        except OSError as exc:
+            return 0, {"error": reach_reason(exc)}
         except Exception as exc:
             raise BrainError("internal", self._scrub(str(exc)) or "Something went wrong.", "") from None
         if not isinstance(body, dict):
@@ -356,7 +355,9 @@ def _http(
         def redirect_request(self, req: Any, fp: Any, code: int, msg: str, hdrs: Any, newurl: str) -> None:
             return None
 
-    opener = urllib.request.build_opener(_NoRedirect)
+    opener = urllib.request.build_opener(
+        _NoRedirect, urllib.request.HTTPSHandler(context=client_context()),
+    )
     try:
         with opener.open(request, timeout=timeout) as response:
             raw = response.read(8192)
@@ -367,8 +368,8 @@ def _http(
         finally:
             exc.close()
         status = exc.code
-    except (urllib.error.URLError, TimeoutError, OSError):
-        return 0, {}
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        return 0, {"error": reach_reason(exc)}
     try:
         body = json.loads(raw.decode("utf-8", errors="replace") or "{}")
     except json.JSONDecodeError:
