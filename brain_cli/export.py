@@ -135,7 +135,7 @@ def write_file(path: Path, text: str) -> None:
         raise BrainError("usage", f"No folder {parent}.", "Choose a folder that exists.")
     temporary = parent / f".{path.name}.{os.getpid()}.tmp"
     try:
-        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     except OSError as exc:
         raise BrainError("storage", f"Could not write {path.name}.", "Check the disk and try again.") from exc
     try:

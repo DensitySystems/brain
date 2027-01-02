@@ -296,7 +296,7 @@ class Store:
         path = self._path(thread.id)
         existed = path.exists()
         try:
-            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
         except OSError as exc:
             raise self._storage(exc) from exc
         try:
@@ -493,7 +493,7 @@ class Store:
 
     def _append_hidden(self, name: str, data: bytes) -> None:
         path = self.logs / name
-        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        fd = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
         try:
             try:
                 os.chmod(path, 0o600)
@@ -530,7 +530,7 @@ class Store:
         """One lock for every writer. A single O_APPEND write is not atomic on Windows."""
         self._ensure()
         path = self.logs / ".lock"
-        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
         try:
             try:
                 os.chmod(path, 0o600)

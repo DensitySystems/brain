@@ -42,7 +42,7 @@ try:
 except ImportError:
     termios = None
 
-VERSION = "0.3.3"
+VERSION = "0.3.4"
 USER_AGENT = "Density-Brain-CLI/" + VERSION
 
 # Printable ASCII, the ascii charset of the digital-rain pattern

@@ -76,10 +76,14 @@ def alive(pid: int) -> bool:
     except PermissionError:
         return True
     stat = Path(f"/proc/{pid}/stat")
-    if stat.exists():
-        fields = stat.read_text(encoding="utf-8").rsplit(")", 1)[-1].split()
-        if fields and fields[0] == "Z":
-            return False
+    try:
+        text = stat.read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        # The process can be reaped between the signal check and this read.
+        return False
+    fields = text.rsplit(")", 1)[-1].split()
+    if fields and fields[0] == "Z":
+        return False
     return True
 
 
@@ -90,7 +94,9 @@ Path(os.environ["RECORD"]).write_bytes(sys.stdin.buffer.read())
 
 URL_TOOL = """import os, sys
 from pathlib import Path
-Path(os.environ["RECORD"]).write_text(sys.argv[-1], encoding="utf-8")
+name = os.environ.get("BRAIN_URL_FILE") or ""
+text = Path(name).read_text(encoding="utf-8") if name else sys.argv[-1]
+Path(os.environ["RECORD"]).write_text(text, encoding="utf-8")
 """
 
 EDITOR_KEEP = """import os, sys

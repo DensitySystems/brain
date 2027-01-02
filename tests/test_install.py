@@ -33,6 +33,13 @@ NOTES = "Faster to the first word."
 POSIX = sys.platform != "win32"
 
 
+def _serve(server: ThreadingHTTPServer) -> None:
+    try:
+        server.serve_forever()
+    except OSError:
+        return
+
+
 def bump(version: str) -> str:
     parts = version.split(".")
     parts[-1] = str(int(parts[-1]) + 1)
@@ -105,7 +112,7 @@ class Release:
         self.notes = notes
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
         self.httpd.owner = self  # type: ignore[attr-defined]
-        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=_serve, args=(self.httpd,), daemon=True)
 
     def __enter__(self) -> "Release":
         self.thread.start()

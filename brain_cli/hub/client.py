@@ -26,7 +26,7 @@ from .frame import Response
 from .sse import Parser
 
 PUBLIC_HUB = "https://mcp.densitylabs.tech/mcp"
-USER_AGENT = "Density-Brain-CLI/0.3.3"
+USER_AGENT = "Density-Brain-CLI/0.3.4"
 STREAM_IDLE = 30.0
 POLL = 0.05
 _LOCAL = {"localhost", "127.0.0.1", "::1"}

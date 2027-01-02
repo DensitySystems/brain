@@ -150,7 +150,7 @@ class _Chat:
             dest = self.context.cwd / dest
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(dest, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+            fd = os.open(dest, os.O_CREAT | os.O_TRUNC | os.O_WRONLY | getattr(os, "O_BINARY", 0), 0o600)
             return os.fdopen(fd, "w", encoding="utf-8", newline="\n")
         except OSError:
             raise BrainError(

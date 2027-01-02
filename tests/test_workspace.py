@@ -190,7 +190,7 @@ class Folder(unittest.TestCase):
 
     def test_read_only_full_disk_and_link_folder(self) -> None:
         path = self.root / "note.txt"
-        path.write_text("old\n", encoding="utf-8")
+        path.write_text("old\n", encoding="utf-8", newline="\n")
         path.chmod(0o444)
         ws = self.workspace()
         if (stat.S_IMODE(path.stat().st_mode) & 0o200) == 0:
@@ -202,7 +202,7 @@ class Folder(unittest.TestCase):
 
         locked = self.root / "locked"
         locked.mkdir()
-        (locked / "note.txt").write_text("old\n", encoding="utf-8")
+        (locked / "note.txt").write_text("old\n", encoding="utf-8", newline="\n")
         locked.chmod(0o555)
         try:
             if not os.access(locked, os.W_OK):
@@ -215,7 +215,7 @@ class Folder(unittest.TestCase):
 
         outside = Path(self._tmp.name) / "linked-out"
         outside.mkdir()
-        (outside / "note.txt").write_text("secret\n", encoding="utf-8")
+        (outside / "note.txt").write_text("secret\n", encoding="utf-8", newline="\n")
         try:
             (self.root / "link").symlink_to(outside, target_is_directory=True)
         except (OSError, NotImplementedError):
@@ -240,10 +240,10 @@ class Folder(unittest.TestCase):
     def test_link_swapped_before_publish_is_refused(self) -> None:
         sub = self.root / "sub"
         sub.mkdir()
-        (sub / "note.txt").write_text("old\n", encoding="utf-8")
+        (sub / "note.txt").write_text("old\n", encoding="utf-8", newline="\n")
         outside = Path(self._tmp.name) / "swap-out"
         outside.mkdir()
-        (outside / "note.txt").write_text("secret\n", encoding="utf-8")
+        (outside / "note.txt").write_text("secret\n", encoding="utf-8", newline="\n")
         ws = self.workspace()
 
         def swap() -> None:
@@ -350,10 +350,10 @@ class Folder(unittest.TestCase):
 
     def test_undo_refuses_when_a_file_changed(self) -> None:
         path = self.root / "note.txt"
-        path.write_text("old\n", encoding="utf-8")
+        path.write_text("old\n", encoding="utf-8", newline="\n")
         ws = self.workspace()
         ws.apply(Change("note.txt", "old\n", "new\n"))
-        path.write_text("edited\n", encoding="utf-8")
+        path.write_text("edited\n", encoding="utf-8", newline="\n")
         again = self.workspace()
         with self.assertRaises(BrainError) as caught:
             again.undo()
@@ -362,7 +362,7 @@ class Folder(unittest.TestCase):
 
     def test_undo_command(self) -> None:
         path = self.root / "note.txt"
-        path.write_text("old\n", encoding="utf-8")
+        path.write_text("old\n", encoding="utf-8", newline="\n")
         self.workspace().apply(Change("note.txt", "old\n", "new\n"))
 
         home = self.home
@@ -398,11 +398,12 @@ class Folder(unittest.TestCase):
         (self.root / ".gitignore").write_text(
             "# comment\n\n*.log\n!keep.log\n/secret.txt\nbuild/\ndir/*.tmp\ndocs/**/*.draft\n[Ff]oo.txt\n",
             encoding="utf-8",
+            newline="\n",
         )
         (self.root / "src").mkdir()
-        (self.root / "src" / ".gitignore").write_text("*.o\n!main.o\n", encoding="utf-8")
+        (self.root / "src" / ".gitignore").write_text("*.o\n!main.o\n", encoding="utf-8", newline="\n")
         (self.root / "vendor").mkdir()
-        (self.root / "vendor" / ".gitignore").write_text("*\n!*/\n!*.c\n", encoding="utf-8")
+        (self.root / "vendor" / ".gitignore").write_text("*\n!*/\n!*.c\n", encoding="utf-8", newline="\n")
         (self.root / "vendor" / "sub").mkdir()
         files = {
             "keep.log": False,
@@ -446,22 +447,27 @@ class Folder(unittest.TestCase):
         if init.returncode != 0:
             self.skipTest(init.stderr.strip() or "git init failed")
         paths = sorted(files)
+        payload = ("\n".join(paths) + "\n").encode("utf-8")
         command = [
             "git", "-c", f"core.excludesFile={blank}", "-c", "core.quotePath=false",
+            "-c", "core.autocrlf=false",
             "check-ignore", "--no-index", "--stdin",
         ]
         proc = subprocess.run(
-            command, cwd=self.root, input="\n".join(paths) + "\n", capture_output=True, text=True, env=git, check=False,
+            command, cwd=self.root, input=payload, capture_output=True, env=git, check=False,
         )
         if proc.returncode not in (0, 1):
             command = [item for item in command if item != "--no-index"]
             proc = subprocess.run(
-                command, cwd=self.root, input="\n".join(paths) + "\n",
-                capture_output=True, text=True, env=git, check=False,
+                command, cwd=self.root, input=payload, capture_output=True, env=git, check=False,
             )
         if proc.returncode not in (0, 1):
-            self.skipTest(proc.stderr.strip() or "git check-ignore failed")
-        git_ignored = {line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()}
+            self.skipTest(proc.stderr.decode("utf-8", "replace").strip() or "git check-ignore failed")
+        git_ignored = {
+            line.strip().replace("\\", "/")
+            for line in proc.stdout.decode("utf-8", "replace").splitlines()
+            if line.strip()
+        }
         rules = self.workspace().ignore
         ours = {rel for rel in paths if rules.ignored(rel, (self.root / rel).is_dir())}
         self.assertEqual(ours, git_ignored, f"only us {sorted(ours - git_ignored)} only git {sorted(git_ignored - ours)}")

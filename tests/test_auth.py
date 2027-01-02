@@ -571,7 +571,10 @@ class EitherDoor(AuthCase):
         self.assertEqual([row[0] for row in account.seen], ["/api/cli/device", "/api/cli/device/poll"])
 
     def test_both_closed_still_names_account_centre(self) -> None:
-        auth = DeviceAuth(self.home, "http://127.0.0.1:1", hub_url="http://127.0.0.1:1/mcp", hub_check=lambda: True)
+        closed = _closed_port()
+        auth = DeviceAuth(
+            self.home, f"http://127.0.0.1:{closed}", hub_url=f"http://127.0.0.1:{closed}/mcp", hub_check=lambda: True,
+        )
         with self.assertRaises(BrainError) as caught:
             auth.sign_in_code(lambda code, url: None, Cancel())
         self.assertIn("Connection refused or blocked.", caught.exception.message)
@@ -641,6 +644,23 @@ class EitherDoor(AuthCase):
         self.assertEqual(hub.requests, 0)
 
 
+def _closed_port() -> int:
+    """A port that refuses. Port 1 times out on the Windows runners."""
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+def _serve(server: ThreadingHTTPServer) -> None:
+    try:
+        server.serve_forever()
+    except OSError:
+        return
+
+
 class _Box:
     def __init__(self, handler: Any) -> None:
         self.handler = handler
@@ -669,7 +689,7 @@ class _Box:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=_serve, args=(self.server,), daemon=True).start()
 
     def close(self) -> None:
         self.server.shutdown()
@@ -709,7 +729,7 @@ class _TlsDoor:
         context.load_cert_chain(cert, key)
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
         self.url = f"https://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=_serve, args=(self.server,), daemon=True).start()
 
     def close(self) -> None:
         self.server.shutdown()

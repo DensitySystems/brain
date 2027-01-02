@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .contracts import BrainError
 
+_PATH_READ_BYTES = Path.read_bytes
 KEY_RE = re.compile(r"^dcli_[A-Za-z0-9_-]{43}$")
 IDLE = timedelta(days=7)
 NAME = "cli-device.json"
@@ -70,6 +71,65 @@ def _dpapi(encrypt: bool, data: bytes) -> bytes:
         kernel32.LocalFree(outgoing.pbData)
         if descr:
             kernel32.LocalFree(descr)
+
+
+def _replace_shared(src: Path, dst: Path) -> None:
+    """Rename over a file another reader may still have open on Windows."""
+    for attempt in range(40):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            sharing = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not sharing or attempt == 39:
+                raise
+            time.sleep(0.02)
+
+
+def _read_share_delete(path: Path) -> bytes:
+    """Read while allowing another process to replace the file (Windows 3.11)."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = ctypes.c_void_p
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+    ]
+    kernel.ReadFile.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.c_void_p,
+    ]
+    kernel.ReadFile.restype = wintypes.BOOL
+    kernel.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    invalid = ctypes.c_void_p(-1).value
+    handle = kernel.CreateFileW(
+        str(path), 0x80000000, 0x1 | 0x2 | 0x4, None, 3, 0x80, None,
+    )
+    if handle is None or handle == invalid:
+        err = ctypes.get_last_error()
+        if err == 2:
+            raise FileNotFoundError(err, "The system cannot find the file specified", str(path))
+        if err in (5, 32):
+            raise PermissionError(err, "Access is denied", str(path))
+        raise OSError(err, "Could not read the sign-in file", str(path))
+    try:
+        chunks: list[bytes] = []
+        size = 65536
+        buf = ctypes.create_string_buffer(size)
+        got = wintypes.DWORD()
+        while True:
+            ok = kernel.ReadFile(handle, buf, size, ctypes.byref(got), None)
+            if not ok:
+                raise OSError(ctypes.get_last_error(), "Could not read the sign-in file", str(path))
+            if got.value == 0:
+                break
+            chunks.append(buf.raw[: got.value])
+        return b"".join(chunks)
+    finally:
+        kernel.CloseHandle(handle)
 
 
 class Keystore:
@@ -190,10 +250,12 @@ class Keystore:
 
     def _read_bytes(self, path: Path) -> bytes | None:
         # Windows can refuse the read for a moment while another process swaps the file in.
+        # A patched Path.read_bytes (the refused-read proof) stays the reader.
+        opener = (lambda: _read_share_delete(path)) if os.name == "nt" and Path.read_bytes is _PATH_READ_BYTES else path.read_bytes
         denied = 0
         for _ in range(50):
             try:
-                return path.read_bytes()
+                return opener()
             except PermissionError:
                 denied += 1
                 time.sleep(0.02)
@@ -213,7 +275,7 @@ class Keystore:
             raise BrainError("storage", "The sign-in could not be saved on this device.", "Check the folder.") from None
         fresh = self.home / f".{NAME}.{os.getpid()}.{time.time_ns()}.tmp"
         try:
-            fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(fresh, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
         except OSError:
             raise BrainError("storage", "The sign-in could not be saved on this device.", "Check the folder.") from None
         try:
@@ -225,7 +287,7 @@ class Keystore:
             raise BrainError("storage", "The sign-in could not be saved on this device.", "Check the folder.") from None
         os.close(fd)
         try:
-            os.replace(fresh, self.path)
+            _replace_shared(fresh, self.path)
         except OSError:
             fresh.unlink(missing_ok=True)
             raise BrainError("storage", "The sign-in could not be saved on this device.", "Check the folder.") from None

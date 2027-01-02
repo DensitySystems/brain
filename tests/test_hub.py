@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,6 +19,23 @@ from brain_cli.hub.client import Client  # noqa: E402
 from brain_cli.hub.frame import Response  # noqa: E402
 from brain_cli.hub.sse import Parser  # noqa: E402
 from hub import KEY, Hub, Stream  # noqa: E402
+
+
+def _closed_port() -> int:
+    """A port that refuses. Port 1 times out on the Windows runners."""
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
+def _serve(server: object) -> None:
+    try:
+        server.serve_forever()  # type: ignore[attr-defined]
+    except OSError:
+        return
 
 
 def _sse(events: list[dict], crlf: bool = False) -> bytes:
@@ -317,7 +335,7 @@ class Failures(HubCase):
         self.assertEqual(caught.exception.code, "protocol")
 
     def test_refused_unknown_and_bad_certificate(self) -> None:
-        refused = Client("http://127.0.0.1:1/mcp", KEY, timeout=2)
+        refused = Client(f"http://127.0.0.1:{_closed_port()}/mcp", KEY, timeout=2)
         self.addCleanup(refused.close)
         with self.assertRaises(BrainError) as caught:
             refused.chat("q", Cancel(), lambda _text: None)
@@ -535,7 +553,7 @@ class LimitAndProxy(HubCase):
                 self.wfile.write(data)
 
         server = ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=_serve, args=(server,), daemon=True).start()
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
         os.environ["http_proxy"] = f"http://127.0.0.1:{server.server_port}"

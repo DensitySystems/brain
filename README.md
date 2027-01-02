@@ -1,6 +1,6 @@
 # Density Brain CLI
 
-Version 0.3.3.
+Version 0.3.4.
 
 Copyright 2026 Density Systems. Licensed under the [Apache License, Version 2.0](LICENSE).
 

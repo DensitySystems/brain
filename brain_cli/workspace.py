@@ -24,6 +24,7 @@ SEARCH_CAP = 30
 READ_CAP = 200_000
 _SEARCH_BYTES = 1_000_000
 
+_BINARY = getattr(os, "O_BINARY", 0)
 _OUTSIDE = "That path is outside the folder."
 _LINK = "That path is a link, so nothing was written."
 
@@ -645,13 +646,13 @@ def _open_dir(parent: Path) -> int | None:
 
 def _write_tmp(dir_fd: int | None, parent: Path, tmp: str, data: bytes, mode: int) -> None:
     nofollow = getattr(os, "O_NOFOLLOW", 0)
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow | _BINARY
     try:
         fd = os.open(tmp, flags, mode, dir_fd=dir_fd) if dir_fd is not None else os.open(parent / tmp, flags, mode)
     except (NotImplementedError, OSError):
         if dir_fd is None:
             raise
-        fd = os.open(parent / tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        fd = os.open(parent / tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _BINARY, mode)
     try:
         view = data
         while view:

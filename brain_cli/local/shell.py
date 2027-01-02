@@ -74,12 +74,18 @@ def run(
     env_map = dict(os.environ if env is None else env)
     program = _shell(env_map)
     # A command is a file the shell reads. Linux refuses one argument longer than 128 KB.
+    # On Windows, /s strips one pair of quotes from the raw command line. A list would
+    # escape the quotes inside the command, so cmd would not run it.
     script = "" if os.name == "nt" else _command_file(command)
-    argv = [program, "/c", command] if not script else [program, script]
+    if script:
+        launched: str | list[str] = _place.argv_for([program, script])
+    else:
+        shown = f'"{program}"' if " " in program else program
+        launched = f'{shown} /d /s /c "{command}"'
     try:
         try:
             proc = subprocess.Popen(
-                _place.argv_for(argv),
+                launched,
                 cwd=os.fspath(folder),
                 env=env_map,
                 stdin=subprocess.DEVNULL,

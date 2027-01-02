@@ -25,6 +25,7 @@ from .contracts import (
     Thread, TurnEvent, settled,
 )
 
+_BINARY = getattr(os, "O_BINARY", 0)
 FRAME = 1 / 60
 TICK = 0.1
 AGAIN = 2.0  # A second Ctrl-C or Esc still counts inside this window.
@@ -49,12 +50,25 @@ def _mkdir(path: Path) -> None:
         pass
 
 
+def _replace_shared(src: Path, dst: Path) -> None:
+    """Rename over a file another reader may still have open on Windows."""
+    for attempt in range(40):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            sharing = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32)
+            if not sharing or attempt == 39:
+                raise
+            time.sleep(0.02)
+
+
 def atomic_write(path: Path, data: str, *, sync: bool = True) -> None:
     """Replace path with a finished file. A kill keeps the old one or the new one."""
     _mkdir(path.parent)
     temporary = path.with_name(path.name + ".tmp")
     blob = data.encode("utf-8")
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _BINARY, 0o600)
     try:
         view = memoryview(blob)
         while view:
@@ -66,7 +80,7 @@ def atomic_write(path: Path, data: str, *, sync: bool = True) -> None:
             os.fsync(fd)
     finally:
         os.close(fd)
-    os.replace(temporary, path)
+    _replace_shared(temporary, path)
 
 
 class Draft:

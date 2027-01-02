@@ -60,6 +60,12 @@ class _Server(http.server.ThreadingHTTPServer):
         self.accepts += 1
         return conn, addr
 
+    def serve_forever(self, poll_interval: float = 0.5) -> None:  # type: ignore[override]
+        try:
+            super().serve_forever(poll_interval)
+        except OSError:
+            return
+
     def handle_error(self, request, client_address) -> None:  # type: ignore[no-untyped-def]
         # The client closes to cancel. That is not a fault in the stand-in.
         exc = sys.exception()

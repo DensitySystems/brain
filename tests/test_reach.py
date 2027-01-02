@@ -40,6 +40,16 @@ def _cert(directory: Path, name: str, san: str) -> tuple[str, str]:
     return cert, key
 
 
+def _closed_port() -> int:
+    """A port that refuses. Port 1 times out on the Windows runners."""
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+    finally:
+        sock.close()
+
+
 def _listen() -> tuple[socket.socket, int]:
     server = socket.socket()
     server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -90,7 +100,7 @@ class Reasons(unittest.TestCase):
 
     def test_account_request_names_each_reason(self) -> None:
         brain = load()
-        os.environ["BRAIN_ACCOUNT_ORIGIN"] = "http://127.0.0.1:1"
+        os.environ["BRAIN_ACCOUNT_ORIGIN"] = f"http://127.0.0.1:{_closed_port()}"
         status, body = brain["account_request"]("/api/cli/device", {"deviceSecretHash": "abc"}, timeout=2)
         self.assertEqual(status, 0)
         self.assertEqual(body.get("error"), "Connection refused or blocked.")
@@ -122,8 +132,9 @@ class Reasons(unittest.TestCase):
     def test_sign_in_screen_uses_the_reason(self) -> None:
         brain = load()
         shown: list[str] = []
-        os.environ["BRAIN_ACCOUNT_ORIGIN"] = "http://127.0.0.1:1"
-        os.environ["BRAIN_HUB"] = "http://127.0.0.1:1/mcp"
+        closed = _closed_port()
+        os.environ["BRAIN_ACCOUNT_ORIGIN"] = f"http://127.0.0.1:{closed}"
+        os.environ["BRAIN_HUB"] = f"http://127.0.0.1:{closed}/mcp"
         text = brain["code_sign_in"](shown.append)
         self.assertIn("Connection refused or blocked.", text)
         self.assertIn("Could not reach Account Centre.", text)
@@ -135,7 +146,7 @@ class Reasons(unittest.TestCase):
         brain = load()
         chat = brain["mcp_chat"]
         with self.assertRaises(brain["BrainError"]) as caught:
-            chat("http://127.0.0.1:1/mcp", KEY, "hi")
+            chat(f"http://127.0.0.1:{_closed_port()}/mcp", KEY, "hi")
         self.assertIn("Connection refused or blocked.", str(caught.exception))
         self.assertNotIn(KEY, str(caught.exception))
 
@@ -198,8 +209,9 @@ class Reasons(unittest.TestCase):
     def test_check_prints_each_result_and_no_secret(self) -> None:
         home = Path(tempfile.mkdtemp())
         (home / "cli-device.json").write_text('{"key": "%s", "lastUsedAt": "2027-01-02T00:00:00+00:00"}' % KEY)
-        (home / "config.toml").write_text('[mcp]\nurl = "http://127.0.0.1:1/mcp"\n')
-        env = dict(os.environ, BRAIN_HOME=str(home), BRAIN_ACCOUNT_ORIGIN="http://127.0.0.1:1", PYTHONUTF8="1")
+        closed = _closed_port()
+        (home / "config.toml").write_text(f'[mcp]\nurl = "http://127.0.0.1:{closed}/mcp"\n')
+        env = dict(os.environ, BRAIN_HOME=str(home), BRAIN_ACCOUNT_ORIGIN=f"http://127.0.0.1:{closed}", PYTHONUTF8="1")
         done = subprocess.run(
             [sys.executable, str(BRAIN), "check"],
             capture_output=True, text=True, env=env, timeout=20,
@@ -263,6 +275,13 @@ class Reasons(unittest.TestCase):
             conn.close()
 
 
+def _quiet_serve(server: http.server.ThreadingHTTPServer) -> None:
+    try:
+        server.serve_forever()
+    except OSError:
+        return
+
+
 class Hello(unittest.TestCase):
     """A fresh start asks the hub to say hello, and sends no key."""
 
@@ -304,7 +323,7 @@ class Hello(unittest.TestCase):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        threading.Thread(target=_quiet_serve, args=(server,), daemon=True).start()
         return server.server_port
 
     def test_the_hub_hello_is_read_with_no_key(self) -> None:

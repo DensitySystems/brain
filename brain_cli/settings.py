@@ -647,7 +647,7 @@ def _atomic(path: Path, text: str) -> None:
     temporary = path.with_name(f".{path.name}.tmp")
     data = text.encode("utf-8")
     try:
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     except OSError:
         raise BrainError("config", f"Could not write {path.name}.") from None
     try:

@@ -29,11 +29,13 @@ def wsl(env: Mapping[str, str]) -> bool:
     return bool(env.get("WSL_DISTRO_NAME") or env.get("WSL_INTEROP"))
 
 
-def which(name: str, path: str) -> str | None:
+def which(name: str, path: str, *, pathext: str | None = None) -> str | None:
     """An executable on this PATH. Windows also finds PATHEXT suffixes."""
-    suffixes: Sequence[str] = ("",) if os.name != "nt" else tuple(
-        os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";")
-    )
+    if os.name != "nt":
+        suffixes: Sequence[str] = ("",)
+    else:
+        raw = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD") if pathext is None else pathext
+        suffixes = tuple(part for part in raw.split(";") if part) or (".COM", ".EXE", ".BAT", ".CMD")
     for folder in path.split(os.pathsep):
         if not folder:
             continue
@@ -75,10 +77,22 @@ def split_windows(value: str) -> list[str]:
     return parts
 
 
+def _cmd_exe() -> str:
+    """cmd.exe by full path. A test PATH often does not include System32."""
+    spec = os.environ.get("COMSPEC", "")
+    if spec and os.path.isfile(spec):
+        return spec
+    root = os.environ.get("SYSTEMROOT") or os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = os.path.join(root, "System32", "cmd.exe")
+    if os.path.isfile(candidate):
+        return candidate
+    return spec or "cmd.exe"
+
+
 def argv_for(argv: list[str]) -> list[str]:
     """Run a batch file through cmd. CreateProcess will not start one itself."""
     if os.name == "nt" and argv and argv[0].lower().endswith((".cmd", ".bat")):
-        return ["cmd.exe", "/d", "/c", *argv]
+        return [_cmd_exe(), "/d", "/c", *argv]
     return argv
 
 

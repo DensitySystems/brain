@@ -100,7 +100,7 @@ class Journal:
     def _write(self, turns: list[list[dict[str, Any]]]) -> None:
         data = "".join(json.dumps(turn, ensure_ascii=False) + "\n" for turn in turns).encode("utf-8")
         tmp = self.path.with_name(self.path.name + ".tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
         try:
             os.write(fd, data)
             os.fsync(fd)

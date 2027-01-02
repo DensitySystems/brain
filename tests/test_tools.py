@@ -96,7 +96,7 @@ class Steps(unittest.TestCase):
 
     def test_write_needs_a_full_read_and_edit_is_write(self) -> None:
         path = self.root / "note.txt"
-        path.write_text("old\nmore\n", encoding="utf-8")
+        path.write_text("old\nmore\n", encoding="utf-8", newline="\n")
         early = write_run(ToolCall("write", "note.txt", "<<<FILE>>>\nnew\n<<<END>>>"), self.ws)
         self.assertTrue(early.failed)
         self.assertIsNone(early.change)
