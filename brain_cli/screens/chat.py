@@ -9,6 +9,7 @@ from brain_cli.contracts import (
     PLAIN, BrainError, Canvas, ChangeEvent, DoneEvent, FailedEvent, InputEvent, Key, Line, Paste, ResetEvent,
     Resize, Scroll, StatusEvent, StepEvent, Style, TextEvent, cells,
 )
+from brain_cli.images import saved_path
 from brain_cli.screens._chat_layout import MarkerGate, render_message, shorten, visible_answer, wrap_line
 
 _ESC_GAP = 0.4
@@ -37,6 +38,17 @@ _STYLE = {
 
 def _line(kind: str, text: str) -> Line:
     return ((text, _STYLE.get(kind, PLAIN)),)
+
+
+def _file_beside(app: object) -> str:
+    """A saved path already in this thread, shown next to the image indicator."""
+    thread = getattr(app, "thread", None)
+    if thread is None:
+        return ""
+    try:
+        return saved_path(thread)
+    except Exception:
+        return ""
 
 
 class Chat:
@@ -419,6 +431,10 @@ class Chat:
             label = self._status
             if self._busy(app) and label == "Generating image" and self._seconds > 0:
                 label = f"Generating image {self._seconds}s"
+            if label.startswith("Generating image"):
+                path = _file_beside(app)
+                if path:
+                    label = f"{label}  File: {path}"
             rows.append(_line("status", label))
         elif self._busy(app) and not live and not self._status:
             label = "thinking" if self._seconds <= 0 else f"thinking {self._seconds}s"

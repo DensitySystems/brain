@@ -7,7 +7,9 @@ bytes are fetched later. A failure or a slow job is a line in the same chat.
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
 from dataclasses import dataclass
 
 from .contracts import Thread
@@ -34,6 +36,9 @@ class ImageView:
     text: str = ""
     path: str = ""
     detail: str = ""
+    kind: str = "image"
+    job_id: str = ""
+    error: str = ""
 
 
 def picture_prompt(text: str) -> str | None:
@@ -68,21 +73,108 @@ def image_from_payload(payload: object) -> tuple[str, ImageView]:
     text = payload.get("text")
     path = payload.get("path")
     detail = payload.get("detail")
+    kind = payload.get("kind")
+    error = payload.get("error")
+    job_text = job if isinstance(job, str) else ""
     return (
-        job if isinstance(job, str) else "",
+        job_text,
         ImageView(
             state,
             text if isinstance(text, str) else "",
             path if isinstance(path, str) else "",
             detail if isinstance(detail, str) else "",
+            kind.strip() if isinstance(kind, str) and kind.strip() else "image",
+            job_text,
+            error if isinstance(error, str) else "",
         ),
     )
 
 
+def failed_line(view: ImageView) -> str:
+    """A failed picture keeps the old sentence. Any other kind says the file failed."""
+    kind = (view.kind or "image").strip() or "image"
+    if kind == "image":
+        return FAILED
+    extra = (view.error or view.detail or "").strip()
+    if extra and extra != "The file failed.":
+        return "The file failed.\n" + extra
+    return "The file failed."
+
+
 def ready_line(view: ImageView) -> str:
     """What the same chat shows once the file is here."""
-    words = view.text.strip() or "Here is the image."
+    kind = (view.kind or "image").strip() or "image"
+    words = view.text.strip() or ("Here is the image." if kind == "image" else "Here is the file.")
     path = view.path.strip()
     if not path:
-        return FAILED
-    return f"{words}\nImage: {path}"
+        return failed_line(view)
+    if kind == "image":
+        head = f"{words}\nImage: {path}"
+    else:
+        head = f"{words}\nFile: {path}"
+    return "\n".join([
+        head,
+        f"kind: {kind}",
+        f"state: {view.state}",
+        f"job_id: {view.job_id}",
+        "This file stays in the chat for a follow-up.",
+    ])
+
+
+_SAVED = re.compile(r"(?m)^(?:Image|File):[ \t]*(\S+)\s*$")
+_OPEN = re.compile(
+    r"^(?:please\s+)?open\s+(?:it|that|the\s+(?:file|picture|image|video|audio))"
+    r"\s*\.?\s*$",
+    re.IGNORECASE,
+)
+
+
+def saved_path(thread: Thread) -> str:
+    """The last saved path printed in this thread. Empty when there is none."""
+    found = ""
+    for message in getattr(thread, "messages", None) or []:
+        text = getattr(message, "text", "") or ""
+        for match in _SAVED.finditer(text):
+            found = match.group(1)
+    return found
+
+
+def open_ask(text: str) -> bool:
+    """True when the person asked to open the file already in this chat."""
+    return _OPEN.match(text.strip()) is not None
+
+
+def _can_open(path: str) -> bool:
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"):
+        return False
+    if not os.path.isabs(path):
+        return False
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def _open_with(path: str) -> None:
+    subprocess.run(
+        ["xdg-open", path],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def open_line(thread: Thread) -> str:
+    """Open the saved file, or print the path when this session cannot show it."""
+    path = saved_path(thread)
+    if not path:
+        return "There is no file in this chat."
+    if not _can_open(path):
+        return f"Saved file: {path}\nCould not open it from here."
+    try:
+        _open_with(path)
+    except Exception:
+        return f"Saved file: {path}\nCould not open it from here."
+    return f"Opened {path}"

@@ -123,6 +123,14 @@ class ChatScreen(unittest.TestCase):
         self.assertIn("Make a picture of a red square.", later)
         self.assertFalse(any(name == "pop" for name, _rest in self.app.calls))
 
+    def test_generating_image_shows_the_saved_file_beside_it(self) -> None:
+        self.app.busy = True
+        self.app.thread.messages.append(Message("brain", "Here is the image.\nImage: /tmp/red-square.png"))
+        self.screen.note(StatusEvent("Generating image"))
+        shown = frame(self.screen, self.app)
+        self.assertIn("Generating image", shown)
+        self.assertIn("File: /tmp/red-square.png", shown)
+
     def test_steps_fold_and_unfold(self) -> None:
         self.screen.note(StepEvent("read app.py"))
         self.screen.note(StepEvent("list ."))

@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from brain_cli.contracts import (  # noqa: E402
     BrainError, Cancel, DoneEvent, FailedEvent, Message, Reply, StatusEvent, Thread,
 )
-from brain_cli.images import FAILED, GENERATING, SLOW, ImageView, picture_prompt  # noqa: E402
+from brain_cli.images import (  # noqa: E402
+    FAILED, GENERATING, SLOW, ImageView, open_ask, picture_prompt, ready_line,
+)
 from brain_cli.hub.client import _image_view  # noqa: E402
 from brain_cli.turns import Engine  # noqa: E402
 
@@ -139,6 +143,69 @@ class PictureAsk(unittest.TestCase):
             "result": {"content": [{"type": "text", "text": "no"}], "structuredContent": {"state": "nope"}},
         })
         self.assertEqual(failed.state, "failed")
+
+
+class FileInChat(unittest.TestCase):
+    def test_a_video_ready_line_names_the_file(self) -> None:
+        text = ready_line(ImageView("ready", "", "/tmp/clip.mp4", "", "video", "job-v", ""))
+        self.assertIn("File: /tmp/clip.mp4", text)
+        self.assertIn("kind: video", text)
+        self.assertIn("job_id: job-v", text)
+        self.assertIn("This file stays in the chat for a follow-up.", text)
+        self.assertNotIn("Image:", text)
+
+    def test_a_failed_video_is_said_in_the_chat(self) -> None:
+        events = _run(
+            _Pictures([ImageView("failed", kind="video", error="encoder stopped")]),
+            "image: a red square",
+        )
+        self.assertIn("The file failed.", events[-1].reply.text)
+        self.assertIn("encoder stopped", events[-1].reply.text)
+
+    def test_a_follow_up_uses_the_saved_file(self) -> None:
+        class Remember(_Quiet):
+            def __init__(self) -> None:
+                self.prompts: list[str] = []
+
+            def chat(self, prompt: str, cancel: Cancel, on_text: object) -> Reply:
+                self.prompts.append(prompt)
+                return Reply("brighter")
+
+        backend = Remember()
+        earlier = [
+            Message("you", "Make a picture of a red square."),
+            Message("brain", "Here is the image.\nImage: /tmp/red-square.png\nkind: image"),
+        ]
+        events = _run(backend, "make it brighter", earlier)
+        self.assertEqual(events[-1].reply.text, "brighter")
+        self.assertIn("/tmp/red-square.png", backend.prompts[0])
+        self.assertIn("make it brighter", backend.prompts[0])
+
+    def test_open_prints_the_path_when_it_cannot_show_the_file(self) -> None:
+        self.assertFalse(open_ask("open"))
+        self.assertTrue(open_ask("open it"))
+        self.assertTrue(open_ask("open the video"))
+        earlier = [Message("brain", "File: /tmp/does-not-exist.bin\nkind: video")]
+        events = _run(_Quiet(), "open it", earlier)
+        self.assertIn("Saved file: /tmp/does-not-exist.bin", events[-1].reply.text)
+        self.assertIn("Could not open it from here.", events[-1].reply.text)
+
+    def test_open_uses_the_saved_file(self) -> None:
+        import tempfile
+        from brain_cli import images
+
+        opened: list[str] = []
+
+        def fake_open(path: str) -> None:
+            opened.append(path)
+
+        with tempfile.NamedTemporaryFile() as handle:
+            earlier = [Message("brain", f"Image: {handle.name}")]
+            env = {key: value for key, value in os.environ.items() if key not in ("SSH_CONNECTION", "SSH_TTY")}
+            with patch.dict(os.environ, env, clear=True), patch.object(images, "_open_with", fake_open):
+                events = _run(_Quiet(), "open the picture", earlier)
+        self.assertEqual(opened, [handle.name])
+        self.assertEqual(events[-1].reply.text, f"Opened {handle.name}")
 
 
 if __name__ == "__main__":

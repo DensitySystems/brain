@@ -31,7 +31,10 @@ from .contracts import (
     Workspace,
     clean,
 )
-from .images import FAILED, GENERATING, SLOW, ImageView, image_messages, picture_prompt, ready_line
+from .images import (
+    FAILED, GENERATING, SLOW, ImageView, failed_line, image_messages, open_ask, open_line,
+    picture_prompt, ready_line,
+)
 from .notes import first_open
 from .prompt import build
 
@@ -118,6 +121,8 @@ class Engine:
             notice = first_open(workspace.root)
             if notice and not self._emit(emit, cancel, StatusEvent(notice)):
                 return
+        if self._open_saved(thread, emit):
+            return
         if self._image(thread, cancel, emit):
             return
         steps: list[str] = []
@@ -248,8 +253,19 @@ class Engine:
             if view.state == "slow":
                 self._image_line(emit, SLOW)
                 return True
-            self._image_line(emit, FAILED)
+            self._image_line(emit, failed_line(view))
             return True
+        return True
+
+    def _open_saved(self, thread: Thread, emit: Callable[[TurnEvent], None]) -> bool:
+        """True when this turn asked to open the file already saved in the chat."""
+        latest = ""
+        for message in thread.messages:
+            if message.role == "you":
+                latest = message.text
+        if not open_ask(latest):
+            return False
+        self._image_line(emit, open_line(thread))
         return True
 
     def _image_line(self, emit: Callable[[TurnEvent], None], text: str) -> None:
