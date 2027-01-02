@@ -7,7 +7,6 @@ state, and a bad line in a thread. It never removes a thread.
 from __future__ import annotations
 
 import os
-import socket
 import sys
 import threading
 import time
@@ -23,6 +22,7 @@ from brain_cli.contracts import BrainError, Command, Context
 from brain_cli.crash import MARKER, failures, restore
 from brain_cli.debug import log, scrub
 from brain_cli.settings import _toml_line
+from brain_cli.trust import create_connection
 
 INDEX = "index"
 PROBE_TIMEOUT = 2.0
@@ -70,7 +70,7 @@ def tcp_probe(url: str, timeout: float = PROBE_TIMEOUT) -> Probe:
         if not host:
             return False
         try:
-            with socket.create_connection((host, port), timeout):
+            with create_connection((host, port), timeout):
                 return True
         except OSError:
             return False

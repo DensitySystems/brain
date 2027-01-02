@@ -21,6 +21,12 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+
+class _Door(ThreadingHTTPServer):
+    """Twenty sign-in checks connect at once. The default queue of 5 refuses the rest on Windows."""
+
+    request_queue_size = 128
+
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from brain_cli.auth import REVOKE_TIMEOUT, DeviceAuth, open_auth  # noqa: E402
@@ -571,8 +577,7 @@ class EitherDoor(AuthCase):
         self.assertEqual([row[0] for row in account.seen], ["/api/cli/device", "/api/cli/device/poll"])
 
     def test_both_closed_still_names_account_centre(self) -> None:
-        held, closed = _refused_socket()
-        self.addCleanup(held.close)
+        closed = _refused_port()
         auth = DeviceAuth(
             self.home, f"http://127.0.0.1:{closed}", hub_url=f"http://127.0.0.1:{closed}/mcp", hub_check=lambda: True,
         )
@@ -645,11 +650,13 @@ class EitherDoor(AuthCase):
         self.assertEqual(hub.requests, 0)
 
 
-def _refused_socket() -> tuple[socket.socket, int]:
-    """A bound socket that never listens. A closed port times out on Windows."""
+def _refused_port() -> int:
+    """An unbound 127.0.0.1 port. A bound socket that never listens times out on macOS."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
-    return sock, int(sock.getsockname()[1])
+    port = int(sock.getsockname()[1])
+    sock.close()
+    return port
 
 
 def _serve(server: ThreadingHTTPServer) -> None:
@@ -685,7 +692,7 @@ class _Box:
                 self.end_headers()
                 self.wfile.write(raw)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = _Door(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
         threading.Thread(target=_serve, args=(self.server,), daemon=True).start()
 
@@ -722,7 +729,7 @@ class _TlsDoor:
                 self.end_headers()
                 self.wfile.write(raw)
 
-        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.server = _Door(("127.0.0.1", 0), Handler)
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
         self.server.socket = context.wrap_socket(self.server.socket, server_side=True)

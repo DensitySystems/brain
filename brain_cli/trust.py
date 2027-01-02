@@ -8,8 +8,11 @@ to that root. Nothing here turns verification or hostname checks off.
 from __future__ import annotations
 
 import errno
+import http.client
+import os
 import socket
 import ssl
+import urllib.request
 from collections.abc import Mapping
 
 # Self-signed ISRG Root X1, as published by Let's Encrypt.
@@ -167,6 +170,115 @@ def reach_reason(exc: BaseException) -> str:
     if any(_unknown_name(item) for item in items):
         return REASONS[0]
     return REASONS[2]
+
+
+try:
+    _GLOBAL_TIMEOUT = socket._GLOBAL_DEFAULT_TIMEOUT  # type: ignore[attr-defined]
+except AttributeError:  # pragma: no cover - the stdlib has kept this sentinel
+    _GLOBAL_TIMEOUT = object()
+
+# _WSAIOW(IOC_VENDOR, 17). One SYN, then the reset, instead of two seconds of retries.
+_SIO_TCP_INITIAL_RTO = 0x98000011
+_NO_SYN_RETRANSMISSIONS = 254
+
+
+def _loopback(address: object) -> bool:
+    host = address[0] if isinstance(address, tuple) and address else ""
+    text = str(host)
+    return text == "::1" or text.startswith("127.")
+
+
+def _no_syn_retransmit(sock: socket.socket) -> None:
+    """Windows reports a closed loopback port only after it resends the SYN.
+
+    That takes about two seconds, so a two-second deadline becomes a timeout
+    before the reset arrives. Asking for no retransmissions makes the same
+    reset a refusal. A host that never answers is still a timeout.
+    """
+    if os.name != "nt":
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    class Params(ctypes.Structure):
+        _fields_ = [("Rtt", ctypes.c_ushort), ("MaxSynRetransmissions", ctypes.c_ubyte)]
+
+    params = Params(0, _NO_SYN_RETRANSMISSIONS)
+    try:
+        ws2 = ctypes.WinDLL("ws2_32", use_last_error=True)
+        ws2.WSAIoctl.argtypes = [
+            ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+            ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD),
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        ws2.WSAIoctl.restype = ctypes.c_int
+        returned = wintypes.DWORD()
+        ws2.WSAIoctl(
+            sock.fileno(), _SIO_TCP_INITIAL_RTO, ctypes.byref(params), ctypes.sizeof(params),
+            None, 0, ctypes.byref(returned), None, None,
+        )
+    except (OSError, TypeError, ValueError, AttributeError):
+        return
+
+
+def create_connection(
+    address: tuple[str, int] | tuple[str, int, int, int],
+    timeout: float | None = _GLOBAL_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """socket.create_connection, and a prompt refusal on Windows loopback."""
+    host, port = address[0], address[1]
+    last: OSError | None = None
+    for res in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        af, socktype, proto, _canon, sa = res
+        sock = socket.socket(af, socktype, proto)
+        try:
+            if timeout is not _GLOBAL_TIMEOUT and timeout is not None:
+                sock.settimeout(timeout)
+            if source_address:
+                sock.bind(source_address)
+            if _loopback(sa):
+                _no_syn_retransmit(sock)
+            sock.connect(sa)
+            return sock
+        except OSError as exc:
+            last = exc
+            try:
+                sock.close()
+            except OSError:
+                pass
+    if last is not None:
+        raise last
+    raise OSError("no address for that host")
+
+
+class _PromptHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self._create_connection = create_connection
+
+
+class _PromptHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self._create_connection = create_connection
+
+
+class _PromptHTTP(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        return self.do_open(_PromptHTTPConnection, req)
+
+
+class _PromptHTTPS(urllib.request.HTTPSHandler):
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        # The context from client_context() already requires a hostname match.
+        # 3.15 has no separate handler flag, and passing one would turn the check off.
+        return self.do_open(_PromptHTTPSConnection, req, context=self._context)
+
+
+def url_opener(*handlers: urllib.request.BaseHandler) -> urllib.request.OpenerDirector:
+    """HTTP and HTTPS that refuse a closed loopback port before the deadline."""
+    return urllib.request.build_opener(*handlers, _PromptHTTP(), _PromptHTTPS(context=client_context()))
 
 
 def reach_sentence(where: str, body: Mapping[str, object] | None = None, exc: BaseException | None = None) -> str:

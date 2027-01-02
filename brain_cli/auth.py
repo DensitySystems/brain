@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from .contracts import BrainError, Cancel, Setting, SignOut
 from .keystore import KEY_RE, Keystore
-from .trust import client_context, reach_reason, reach_sentence
+from .trust import reach_reason, reach_sentence, url_opener
 
 PUBLIC = "https://densitysystems.tech"
 PAGE = "/account-centre?section=secrets"
@@ -421,9 +421,7 @@ def _http(
         def redirect_request(self, req: Any, fp: Any, code: int, msg: str, hdrs: Any, newurl: str) -> None:
             return None
 
-    opener = urllib.request.build_opener(
-        _NoRedirect, urllib.request.HTTPSHandler(context=client_context()),
-    )
+    opener = url_opener(_NoRedirect)
     try:
         with opener.open(request, timeout=timeout) as response:
             raw = response.read(8192)
@@ -449,7 +447,7 @@ def _hub_up(url: str, version: str) -> bool:
         return False
     request = urllib.request.Request(url, method="GET", headers={"User-Agent": f"Density-Brain-CLI/{version}"})
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
+        with url_opener().open(request, timeout=3) as response:
             response.read(256)
             return True
     except urllib.error.HTTPError:

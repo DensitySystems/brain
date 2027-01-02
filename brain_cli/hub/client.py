@@ -20,13 +20,13 @@ from collections.abc import Callable
 from typing import Any, NoReturn
 
 from brain_cli.contracts import BrainError, Cancel, Reply, Setting, clean
-from brain_cli.trust import client_context, connection_refused, reach_reason
+from brain_cli.trust import client_context, connection_refused, create_connection, reach_reason
 
 from .frame import Response
 from .sse import Parser
 
 PUBLIC_HUB = "https://mcp.densitylabs.tech/mcp"
-USER_AGENT = "Density-Brain-CLI/0.3.5"
+USER_AGENT = "Density-Brain-CLI/0.3.6"
 STREAM_IDLE = 30.0
 POLL = 0.05
 _LOCAL = {"localhost", "127.0.0.1", "::1"}
@@ -434,6 +434,7 @@ class Client:
                 conn = http.client.HTTPConnection(proxy[0], proxy[1], timeout=timeout)
             else:
                 conn = http.client.HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout)
+            conn._create_connection = create_connection
             conn.connect()
         except ssl.SSLError as exc:
             raise _offline(exc) from None

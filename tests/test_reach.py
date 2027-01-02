@@ -40,16 +40,17 @@ def _cert(directory: Path, name: str, san: str) -> tuple[str, str]:
     return cert, key
 
 
-def _refused_socket() -> tuple[socket.socket, int]:
-    """A bound socket that never listens.
+def _refused_port() -> int:
+    """An unbound 127.0.0.1 port.
 
-    Windows often drops a SYN to a closed port, so the connect times out.
-    A socket that stays bound and never calls listen resets that SYN.
-    The caller closes it after the check.
+    macOS and Windows drop a SYN to a socket that is bound and not listening,
+    so that connect times out. Nothing bound there is a refusal.
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.bind(("127.0.0.1", 0))
-    return sock, int(sock.getsockname()[1])
+    port = int(sock.getsockname()[1])
+    sock.close()
+    return port
 
 
 def _listen() -> tuple[socket.socket, int]:
@@ -119,9 +120,7 @@ class Reasons(unittest.TestCase):
 
     def test_account_request_names_each_reason(self) -> None:
         brain = load()
-        refused, port = _refused_socket()
-        self.addCleanup(refused.close)
-        os.environ["BRAIN_ACCOUNT_ORIGIN"] = f"http://127.0.0.1:{port}"
+        os.environ["BRAIN_ACCOUNT_ORIGIN"] = f"http://127.0.0.1:{_refused_port()}"
         status, body = brain["account_request"]("/api/cli/device", {"deviceSecretHash": "abc"}, timeout=2)
         self.assertEqual(status, 0)
         self.assertEqual(body.get("error"), "Connection refused or blocked.")
@@ -153,8 +152,7 @@ class Reasons(unittest.TestCase):
     def test_sign_in_screen_uses_the_reason(self) -> None:
         brain = load()
         shown: list[str] = []
-        refused, closed = _refused_socket()
-        self.addCleanup(refused.close)
+        closed = _refused_port()
         os.environ["BRAIN_ACCOUNT_ORIGIN"] = f"http://127.0.0.1:{closed}"
         os.environ["BRAIN_HUB"] = f"http://127.0.0.1:{closed}/mcp"
         text = brain["code_sign_in"](shown.append)
@@ -167,10 +165,8 @@ class Reasons(unittest.TestCase):
     def test_mcp_chat_names_each_reason(self) -> None:
         brain = load()
         chat = brain["mcp_chat"]
-        refused, port = _refused_socket()
-        self.addCleanup(refused.close)
         with self.assertRaises(brain["BrainError"]) as caught:
-            chat(f"http://127.0.0.1:{port}/mcp", KEY, "hi")
+            chat(f"http://127.0.0.1:{_refused_port()}/mcp", KEY, "hi")
         self.assertIn("Connection refused or blocked.", str(caught.exception))
         self.assertNotIn(KEY, str(caught.exception))
 
@@ -233,8 +229,7 @@ class Reasons(unittest.TestCase):
     def test_check_prints_each_result_and_no_secret(self) -> None:
         home = Path(tempfile.mkdtemp())
         (home / "cli-device.json").write_text('{"key": "%s", "lastUsedAt": "2027-01-02T00:00:00+00:00"}' % KEY)
-        refused, closed = _refused_socket()
-        self.addCleanup(refused.close)
+        closed = _refused_port()
         (home / "config.toml").write_text(f'[mcp]\nurl = "http://127.0.0.1:{closed}/mcp"\n')
         env = dict(os.environ, BRAIN_HOME=str(home), BRAIN_ACCOUNT_ORIGIN=f"http://127.0.0.1:{closed}", PYTHONUTF8="1")
         done = subprocess.run(

@@ -31,7 +31,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from brain_cli.trust import client_context, reach_reason, reach_sentence
+from brain_cli.trust import client_context, create_connection, reach_reason, reach_sentence, url_opener
 
 try:
     import curses
@@ -42,7 +42,7 @@ try:
 except ImportError:
     termios = None
 
-VERSION = "0.3.5"
+VERSION = "0.3.6"
 USER_AGENT = "Density-Brain-CLI/" + VERSION
 
 # Printable ASCII, the ascii charset of the digital-rain pattern
@@ -884,7 +884,7 @@ def clear_device() -> None:
 
 def _url_opener() -> urllib.request.OpenerDirector:
     """Redirects stay off. Certificate and hostname checks stay on."""
-    return urllib.request.build_opener(_NoRedirect, urllib.request.HTTPSHandler(context=client_context()))
+    return url_opener(_NoRedirect)
 
 
 def path_result(url: str, timeout: float = 4.0) -> str:
@@ -901,7 +901,7 @@ def path_result(url: str, timeout: float = 4.0) -> str:
         return "Connection refused or blocked."
     sock: socket.socket | None = None
     try:
-        sock = socket.create_connection((host, port), timeout)
+        sock = create_connection((host, port), timeout)
         if parts.scheme == "https":
             tls = client_context().wrap_socket(sock, server_hostname=host)
             sock = tls

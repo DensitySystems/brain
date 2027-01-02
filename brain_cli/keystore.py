@@ -148,11 +148,10 @@ class Keystore:
     def read(self) -> Record | None:
         """The stored key, even past the idle window. Nothing is deleted."""
         self.why = "missing"
-        if not self.path.exists():
-            return None
         raw = self._read_bytes(self.path)
-        if raw is None:
-            self.why = "bad"
+        if not raw:
+            # A replace can hide the file for a moment. That is not a bad file.
+            self.why = "bad" if self.path.exists() else "missing"
             return None
         try:
             data = json.loads(raw.decode("utf-8"))
@@ -253,16 +252,34 @@ class Keystore:
         # A patched Path.read_bytes (the refused-read proof) stays the reader.
         opener = (lambda: _read_share_delete(path)) if os.name == "nt" and Path.read_bytes is _PATH_READ_BYTES else path.read_bytes
         denied = 0
+        missing = 0
+        empty = 0
         for _ in range(50):
             try:
-                return opener()
+                raw = opener()
             except PermissionError:
                 denied += 1
                 time.sleep(0.02)
+                continue
             except FileNotFoundError:
-                return None
+                # os.replace on Windows can leave a gap. A file that stays gone is signed out.
+                missing += 1
+                if missing >= 5:
+                    return None
+                time.sleep(0.01)
+                continue
             except OSError:
-                return None
+                denied += 1
+                if denied >= 8:
+                    return None
+                time.sleep(0.02)
+                continue
+            if raw:
+                return raw
+            empty += 1
+            if empty >= 5:
+                return raw
+            time.sleep(0.01)
         if denied:
             raise BrainError("storage", "The sign-in file could not be read.", "Try again in a moment.")
         return None
