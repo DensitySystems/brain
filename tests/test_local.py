@@ -7,6 +7,7 @@ import base64
 import os
 import shlex
 import signal
+import subprocess
 import sys
 import tempfile
 import threading
@@ -75,16 +76,36 @@ def alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
+    if not Path("/proc").is_dir():
+        # macOS has no procfs. kill(pid, 0) already succeeded. A zombie still
+        # accepts that signal; ps state Z means it has exited.
+        return _ps_not_zombie(pid)
     stat = Path(f"/proc/{pid}/stat")
     try:
         text = stat.read_text(encoding="utf-8")
-    except (FileNotFoundError, ProcessLookupError):
-        # The process can be reaped between the signal check and this read.
+    except FileNotFoundError:
+        # Reaped between the signal check and this read.
+        return False
+    except ProcessLookupError:
         return False
     fields = text.rsplit(")", 1)[-1].split()
     if fields and fields[0] == "Z":
         return False
     return True
+
+
+def _ps_not_zombie(pid: int) -> bool:
+    try:
+        done = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "state="],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return True
+    state = done.stdout.strip()
+    if not state:
+        return False
+    return not state.startswith("Z")
 
 
 STDIN_TOOL = """import os, sys

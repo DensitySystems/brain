@@ -571,7 +571,8 @@ class EitherDoor(AuthCase):
         self.assertEqual([row[0] for row in account.seen], ["/api/cli/device", "/api/cli/device/poll"])
 
     def test_both_closed_still_names_account_centre(self) -> None:
-        closed = _closed_port()
+        held, closed = _refused_socket()
+        self.addCleanup(held.close)
         auth = DeviceAuth(
             self.home, f"http://127.0.0.1:{closed}", hub_url=f"http://127.0.0.1:{closed}/mcp", hub_check=lambda: True,
         )
@@ -644,14 +645,11 @@ class EitherDoor(AuthCase):
         self.assertEqual(hub.requests, 0)
 
 
-def _closed_port() -> int:
-    """A port that refuses. Port 1 times out on the Windows runners."""
-    sock = socket.socket()
-    try:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-    finally:
-        sock.close()
+def _refused_socket() -> tuple[socket.socket, int]:
+    """A bound socket that never listens. A closed port times out on Windows."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    return sock, int(sock.getsockname()[1])
 
 
 def _serve(server: ThreadingHTTPServer) -> None:

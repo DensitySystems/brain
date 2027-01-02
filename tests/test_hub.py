@@ -21,14 +21,11 @@ from brain_cli.hub.sse import Parser  # noqa: E402
 from hub import KEY, Hub, Stream  # noqa: E402
 
 
-def _closed_port() -> int:
-    """A port that refuses. Port 1 times out on the Windows runners."""
-    sock = socket.socket()
-    try:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-    finally:
-        sock.close()
+def _refused_socket() -> tuple[socket.socket, int]:
+    """A bound socket that never listens. A closed port times out on Windows."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    return sock, int(sock.getsockname()[1])
 
 
 def _serve(server: object) -> None:
@@ -335,7 +332,9 @@ class Failures(HubCase):
         self.assertEqual(caught.exception.code, "protocol")
 
     def test_refused_unknown_and_bad_certificate(self) -> None:
-        refused = Client(f"http://127.0.0.1:{_closed_port()}/mcp", KEY, timeout=2)
+        held, port = _refused_socket()
+        self.addCleanup(held.close)
+        refused = Client(f"http://127.0.0.1:{port}/mcp", KEY, timeout=2)
         self.addCleanup(refused.close)
         with self.assertRaises(BrainError) as caught:
             refused.chat("q", Cancel(), lambda _text: None)

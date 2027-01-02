@@ -7,6 +7,7 @@ to that root. Nothing here turns verification or hostname checks off.
 
 from __future__ import annotations
 
+import errno
 import socket
 import ssl
 from collections.abc import Mapping
@@ -124,9 +125,41 @@ def _unknown_name(exc: BaseException) -> bool:
     )
 
 
+def _marked_refused(exc: BaseException) -> bool:
+    """An active refusal. A TimeoutError that only timed out is not one.
+
+    Windows sometimes raises TimeoutError for WSAECONNREFUSED (10061) when the
+    socket had a deadline. WinError 10060, and any timeout with no refusal
+    errno, is a blackhole and stays a timeout.
+    """
+    if isinstance(exc, ConnectionRefusedError):
+        return True
+    winerror = getattr(exc, "winerror", None)
+    if winerror in (10061, 1225):
+        return True
+    number = getattr(exc, "errno", None)
+    refused = [getattr(errno, "ECONNREFUSED", None), getattr(errno, "WSAECONNREFUSED", None)]
+    if number is not None and number in refused:
+        return True
+    text = str(exc).lower()
+    return (
+        "actively refused" in text
+        or "connection refused" in text
+        or "econnrefused" in text
+        or "refused the network connection" in text
+    )
+
+
+def connection_refused(exc: BaseException) -> bool:
+    """True when some cause is a real refusal, not a silent drop."""
+    return any(_marked_refused(item) for item in _chain(exc))
+
+
 def reach_reason(exc: BaseException) -> str:
     """One of the four plain reasons. The exception text is not returned."""
     items = _chain(exc)
+    if connection_refused(exc):
+        return REASONS[2]
     if any(_timed_out(item) for item in items):
         return REASONS[3]
     if any(_untrusted(item) for item in items):

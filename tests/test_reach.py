@@ -40,14 +40,16 @@ def _cert(directory: Path, name: str, san: str) -> tuple[str, str]:
     return cert, key
 
 
-def _closed_port() -> int:
-    """A port that refuses. Port 1 times out on the Windows runners."""
-    sock = socket.socket()
-    try:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-    finally:
-        sock.close()
+def _refused_socket() -> tuple[socket.socket, int]:
+    """A bound socket that never listens.
+
+    Windows often drops a SYN to a closed port, so the connect times out.
+    A socket that stays bound and never calls listen resets that SYN.
+    The caller closes it after the check.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    return sock, int(sock.getsockname()[1])
 
 
 def _listen() -> tuple[socket.socket, int]:
@@ -98,9 +100,28 @@ class Reasons(unittest.TestCase):
             self.assertNotIn("check_hostname=False", text, path.name)
         self.assertIn("BEGIN CERTIFICATE", ISRG_ROOT_X1)
 
+    def test_a_refusal_stays_a_refusal_when_a_timeout_wraps_it(self) -> None:
+        import errno
+        import urllib.error
+
+        from brain_cli.trust import reach_reason
+
+        wrapped = TimeoutError(errno.ECONNREFUSED, "Connection refused")
+        self.assertEqual(reach_reason(urllib.error.URLError(wrapped)), "Connection refused or blocked.")
+        win = TimeoutError("timed out")
+        win.winerror = 10061
+        self.assertEqual(reach_reason(win), "Connection refused or blocked.")
+        self.assertEqual(reach_reason(TimeoutError("timed out")), "Timed out.")
+        dropped = TimeoutError("the connected party did not properly respond after a period of time")
+        dropped.winerror = 10060
+        self.assertEqual(reach_reason(dropped), "Timed out.")
+        self.assertEqual(reach_reason(OSError("Connection timed out")), "Timed out.")
+
     def test_account_request_names_each_reason(self) -> None:
         brain = load()
-        os.environ["BRAIN_ACCOUNT_ORIGIN"] = f"http://127.0.0.1:{_closed_port()}"
+        refused, port = _refused_socket()
+        self.addCleanup(refused.close)
+        os.environ["BRAIN_ACCOUNT_ORIGIN"] = f"http://127.0.0.1:{port}"
         status, body = brain["account_request"]("/api/cli/device", {"deviceSecretHash": "abc"}, timeout=2)
         self.assertEqual(status, 0)
         self.assertEqual(body.get("error"), "Connection refused or blocked.")
@@ -132,7 +153,8 @@ class Reasons(unittest.TestCase):
     def test_sign_in_screen_uses_the_reason(self) -> None:
         brain = load()
         shown: list[str] = []
-        closed = _closed_port()
+        refused, closed = _refused_socket()
+        self.addCleanup(refused.close)
         os.environ["BRAIN_ACCOUNT_ORIGIN"] = f"http://127.0.0.1:{closed}"
         os.environ["BRAIN_HUB"] = f"http://127.0.0.1:{closed}/mcp"
         text = brain["code_sign_in"](shown.append)
@@ -145,8 +167,10 @@ class Reasons(unittest.TestCase):
     def test_mcp_chat_names_each_reason(self) -> None:
         brain = load()
         chat = brain["mcp_chat"]
+        refused, port = _refused_socket()
+        self.addCleanup(refused.close)
         with self.assertRaises(brain["BrainError"]) as caught:
-            chat(f"http://127.0.0.1:{_closed_port()}/mcp", KEY, "hi")
+            chat(f"http://127.0.0.1:{port}/mcp", KEY, "hi")
         self.assertIn("Connection refused or blocked.", str(caught.exception))
         self.assertNotIn(KEY, str(caught.exception))
 
@@ -209,7 +233,8 @@ class Reasons(unittest.TestCase):
     def test_check_prints_each_result_and_no_secret(self) -> None:
         home = Path(tempfile.mkdtemp())
         (home / "cli-device.json").write_text('{"key": "%s", "lastUsedAt": "2027-01-02T00:00:00+00:00"}' % KEY)
-        closed = _closed_port()
+        refused, closed = _refused_socket()
+        self.addCleanup(refused.close)
         (home / "config.toml").write_text(f'[mcp]\nurl = "http://127.0.0.1:{closed}/mcp"\n')
         env = dict(os.environ, BRAIN_HOME=str(home), BRAIN_ACCOUNT_ORIGIN=f"http://127.0.0.1:{closed}", PYTHONUTF8="1")
         done = subprocess.run(

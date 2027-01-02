@@ -20,13 +20,13 @@ from collections.abc import Callable
 from typing import Any, NoReturn
 
 from brain_cli.contracts import BrainError, Cancel, Reply, Setting, clean
-from brain_cli.trust import client_context, reach_reason
+from brain_cli.trust import client_context, connection_refused, reach_reason
 
 from .frame import Response
 from .sse import Parser
 
 PUBLIC_HUB = "https://mcp.densitylabs.tech/mcp"
-USER_AGENT = "Density-Brain-CLI/0.3.4"
+USER_AGENT = "Density-Brain-CLI/0.3.5"
 STREAM_IDLE = 30.0
 POLL = 0.05
 _LOCAL = {"localhost", "127.0.0.1", "::1"}
@@ -487,6 +487,9 @@ class Client:
     def _io(self, exc: OSError) -> BrainError:
         if self._cancel is not None and self._cancel.cancelled:
             return BrainError("refused", "Stopped.")
+        # A refusal wins over a timeout wrapper. A blackhole has no refusal errno.
+        if connection_refused(exc):
+            return _offline(exc)
         if isinstance(exc, (TimeoutError, socket.timeout)):
             return BrainError("timeout", "Timed out. Could not reach the hub.", "Try again.", retry=True)
         return _offline(exc)

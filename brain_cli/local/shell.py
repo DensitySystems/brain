@@ -209,6 +209,10 @@ def _take(
     return total, head_left, tail
 
 
+# Pids captured when cancel starts. A later snapshot misses children reparented to init.
+_families: dict[int, list[int]] = {}
+
+
 def _stop(proc: subprocess.Popen[bytes]) -> None:
     if proc.poll() is not None and os.name != "posix":
         return
@@ -218,35 +222,141 @@ def _stop(proc: subprocess.Popen[bytes]) -> None:
     pid = proc.pid
     if not pid:
         return
-    threading.Thread(target=_escalate, args=(pid,), daemon=True).start()
+    members = _families.get(pid)
+    if members is None:
+        members = _family(pid)
+        _families[pid] = members
+    threading.Thread(target=_escalate, args=(pid, members), daemon=True).start()
 
 
-def _escalate(pid: int) -> None:
+def _escalate(pid: int, members: list[int]) -> None:
     # SIGINT is not enough: the command is allowed to ignore it, and so are its children.
     for sig, delay in ((signal.SIGINT, 0.1), (signal.SIGTERM, 0.1), (signal.SIGKILL, 0)):
+        _signal_members(pid, members, sig)
+        if delay and _members_gone(members, delay):
+            return
+
+
+def _signal_members(pid: int, members: list[int], sig: int) -> None:
+    # killpg stops when the leader has exited. macOS then leaves children that
+    # ignored the first signal in their own group. Signal those pids too.
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    for member in members:
         try:
-            os.killpg(pid, sig)
+            os.kill(member, sig)
         except (ProcessLookupError, PermissionError, OSError):
-            return
-        if delay and _gone(pid, delay):
-            return
+            pass
 
 
-def _gone(pid: int, seconds: float) -> bool:
+def _members_gone(members: list[int], seconds: float) -> bool:
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
-        if not _group_alive(pid):
+        if not any(_pid_alive(item) for item in members):
             return True
         time.sleep(0.02)
-    return not _group_alive(pid)
+    return not any(_pid_alive(item) for item in members)
 
 
-def _group_alive(pid: int) -> bool:
+def _pid_alive(pid: int) -> bool:
     try:
-        os.killpg(pid, 0)
-    except (ProcessLookupError, PermissionError, OSError):
+        os.kill(pid, 0)
+    except ProcessLookupError:
         return False
-    return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return not _zombie(pid)
+
+
+def _zombie(pid: int) -> bool:
+    if Path("/proc").is_dir():
+        try:
+            text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        except OSError:
+            return False
+        fields = text.rsplit(")", 1)[-1].split()
+        return bool(fields) and fields[0] == "Z"
+    try:
+        done = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "state="],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.stdout.strip().startswith("Z")
+
+
+def _family(pid: int) -> list[int]:
+    """The shell and every descendant, including one the shell put in a new group."""
+    children: dict[int, list[int]] = {}
+    for child, parent in _parent_map().items():
+        children.setdefault(parent, []).append(child)
+    found = [pid]
+    seen = {pid}
+    queue = [pid]
+    while queue:
+        parent = queue.pop()
+        for child in children.get(parent, ()):
+            if child in seen or child <= 0:
+                continue
+            seen.add(child)
+            found.append(child)
+            queue.append(child)
+    return found
+
+
+def _parent_map() -> dict[int, int]:
+    if Path("/proc").is_dir():
+        return _parents_proc()
+    return _parents_ps()
+
+
+def _parents_proc() -> dict[int, int]:
+    parents: dict[int, int] = {}
+    try:
+        entries = list(Path("/proc").iterdir())
+    except OSError:
+        return parents
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text(encoding="utf-8")
+        except OSError:
+            continue
+        fields = text.rsplit(")", 1)[-1].split()
+        if len(fields) < 2:
+            continue
+        try:
+            parents[int(entry.name)] = int(fields[1])
+        except ValueError:
+            continue
+    return parents
+
+
+def _parents_ps() -> dict[int, int]:
+    parents: dict[int, int] = {}
+    try:
+        done = subprocess.run(
+            ["ps", "-ax", "-o", "pid=", "-o", "ppid="],
+            capture_output=True, text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return parents
+    for line in done.stdout.splitlines():
+        parts = line.split()
+        if len(parts) != 2:
+            continue
+        try:
+            child, parent = int(parts[0]), int(parts[1])
+        except ValueError:
+            continue
+        parents[child] = parent
+    return parents
 
 
 def _taskkill(proc: subprocess.Popen[bytes]) -> None:
@@ -268,24 +378,26 @@ def _reap(proc: subprocess.Popen[bytes], cancel: Cancel) -> int:
             proc.stdout.close()
         except OSError:
             pass
-    if cancel.cancelled and os.name == "posix" and proc.pid:
-        # The shell can exit on the first signal while a child that ignores it is still alive.
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and _group_alive(proc.pid):
-            time.sleep(0.02)
-        if _group_alive(proc.pid):
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
     try:
-        proc.wait(timeout=2)
-    except subprocess.TimeoutExpired:
-        _stop(proc)
+        if cancel.cancelled and os.name == "posix" and proc.pid:
+            # The shell can exit on the first signal while a child that ignores it is still alive.
+            members = _families.get(proc.pid) or _family(proc.pid)
+            deadline = time.monotonic() + 2
+            while time.monotonic() < deadline and any(_pid_alive(item) for item in members):
+                time.sleep(0.02)
+            if any(_pid_alive(item) for item in members):
+                _signal_members(proc.pid, members, signal.SIGKILL)
         try:
             proc.wait(timeout=2)
         except subprocess.TimeoutExpired:
+            _stop(proc)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                return 1
+        if proc.returncode is None:
             return 1
-    if proc.returncode is None:
-        return 1
-    return proc.returncode
+        return proc.returncode
+    finally:
+        if proc.pid:
+            _families.pop(proc.pid, None)
