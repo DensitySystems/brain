@@ -1,6 +1,6 @@
 # Density Brain CLI
 
-Version 0.3.6.
+Version 0.3.7.
 
 Copyright 2026 Density Systems. Licensed under the [Apache License, Version 2.0](LICENSE).
 
@@ -43,6 +43,6 @@ eval "$(brain completion bash)"       # tab completion; also zsh and fish
 
 `brain --help` lists the rest. F1 lists the keys. To remove it, run the installer with `--uninstall` (Windows: `-Uninstall`).
 
-If sign-in cannot connect, the screen names the reason: name not found, certificate not trusted, connection refused or blocked, or timed out. `brain check` prints one line for Account Centre and one line for the hub. It sends no key and no code. Certificate checking stays on, including the hostname. The program also trusts the public ISRG Root X1 certificate, so a machine whose store does not have that root can still check the site.
+If sign-in cannot connect, the screen names the reason: name not found, certificate not trusted, connection refused or blocked, or timed out. When the certificate is refused, it also names the issuer it was shown. If no code was made, it says so and does not ask for one. `brain check` prints one line for Account Centre and one line for the hub. It sends no key and no code. Certificate checking stays on, including the hostname. The program trusts the public root list, and on Windows the roots Windows has already stored, so a store that lacks the site's root can still check the site.
 
 With no sign-in, the first thing Brain does is ask the hub to say hello, and it sends no key. The hub address is https://mcp.densitylabs.tech/mcp (a hello is also read at `/hello` on that host). Until that hello comes back, Brain says the hub is not answering hellos yet and signs in through https://densitysystems.tech. When the hub does answer, sign-in tries the hub first and Account Centre after it, with no setting to change.

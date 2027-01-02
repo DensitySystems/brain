@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 from .contracts import BrainError, Cancel, Setting, SignOut
 from .keystore import KEY_RE, Keystore
-from .trust import reach_reason, reach_sentence, url_opener
+from .trust import failure_body, reach_sentence, url_opener
 
 PUBLIC = "https://densitysystems.tech"
 PAGE = "/account-centre?section=secrets"
@@ -364,7 +364,7 @@ class DeviceAuth:
         except BrainError as exc:
             raise BrainError(exc.code, self._scrub(exc.message), self._scrub(exc.hint)) from None
         except OSError as exc:
-            return 0, {"error": reach_reason(exc)}
+            return 0, failure_body(exc)
         except Exception as exc:
             raise BrainError("internal", self._scrub(str(exc)) or "Something went wrong.", "") from None
         if not isinstance(body, dict):
@@ -433,7 +433,7 @@ def _http(
             exc.close()
         status = exc.code
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return 0, {"error": reach_reason(exc)}
+        return 0, failure_body(exc)
     try:
         body = json.loads(raw.decode("utf-8", errors="replace") or "{}")
     except json.JSONDecodeError:

@@ -91,6 +91,16 @@ class Login:
                 ("> " + (hidden if hidden else "paste the key"), Style("accent", bold=True) if hidden else Style("hint")),
             ]
             title = "API key"
+        elif self.phase == "none":
+            lines = [
+                ("No code was made.", Style("text")),
+            ]
+            title = "Sign in"
+        elif self.phase == "code" and not self.code:
+            lines = [
+                ("Asking for a code.", Style("text")),
+            ]
+            title = "Sign in"
         elif self.phase == "code":
             if self.url.startswith("https://") or self.url.startswith("http://"):
                 url_style = Style("link", underline=True, link=self.url)
@@ -101,7 +111,7 @@ class Login:
                 ("", PLAIN),
                 (self.url or "Waiting for the page.", url_style if self.url else Style("hint")),
                 ("", PLAIN),
-                (self.code or "---- ----", Style("accent", bold=True)),
+                (self.code, Style("accent", bold=True)),
             ]
             title = "Sign in with a code"
         else:
@@ -184,6 +194,8 @@ class Login:
             return True
         if self.phase == "choose":
             return self._choose_key(event, app)
+        if self.phase == "none":
+            return True
         if self.phase == "code":
             if event.name == "enter" and not self.running and not (event.ctrl or event.alt or event.shift):
                 self._start_code(app)
@@ -258,6 +270,9 @@ class Login:
         self.failed = True
         self.status = error.message
         self.hint = error.hint
+        # A blank code line reads as "type a code". Nothing was issued.
+        if self.phase == "code" and not self.code:
+            self.phase = "none"
 
     def _finish(self, app: App) -> None:
         if app.context.auth.state() != "signed_in":
@@ -354,9 +369,13 @@ class Login:
         return False
 
     def hints(self, app: App) -> list[tuple[str, str]]:
+        if self.phase == "none":
+            return [("esc", "back")]
         if self.phase == "code":
             if self.running:
                 return [("esc", "cancel")]
+            if not self.code:
+                return [("esc", "back")]
             return [("enter", "new code"), ("esc", "back")]
         if self.phase == "key":
             return [("enter", "sign in"), ("esc", "back")]

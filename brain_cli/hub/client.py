@@ -21,13 +21,21 @@ from typing import Any, NoReturn
 
 from brain_cli.contracts import BrainError, Cancel, Reply, Setting, clean
 from brain_cli.images import ImageView, image_from_payload
-from brain_cli.trust import client_context, connection_refused, create_connection, reach_reason
+from brain_cli.trust import (
+    CheckingHTTPSConnection,
+    client_context,
+    connection_refused,
+    create_connection,
+    peer_issuer,
+    reach_reason,
+    reach_sentence,
+)
 
 from .frame import Response
 from .sse import Parser
 
 PUBLIC_HUB = "https://mcp.densitylabs.tech/mcp"
-USER_AGENT = "Density-Brain-CLI/0.3.6"
+USER_AGENT = "Density-Brain-CLI/0.3.7"
 STREAM_IDLE = 30.0
 POLL = 0.05
 IMAGE_CALL_S = 20.0  # Under the public door. The picture itself is a later poll.
@@ -99,7 +107,12 @@ def _protocol(message: str | None = None) -> BrainError:
 
 def _offline(exc: BaseException | None = None) -> BrainError:
     reason = reach_reason(exc) if exc is not None else "Connection refused or blocked."
-    return BrainError("offline", f"{reason} Could not reach the hub.", "Check your connection.", retry=True)
+    body: dict[str, str] = {"error": reason}
+    if exc is not None:
+        issuer = peer_issuer(exc)
+        if issuer:
+            body["issuer"] = issuer
+    return BrainError("offline", reach_sentence("the hub", body), "Check your connection.", retry=True)
 
 
 def _from_status(code: int) -> BrainError:
@@ -503,12 +516,12 @@ class Client:
             if parsed.scheme == "https":
                 context = client_context()
                 if proxy:
-                    conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+                    conn: http.client.HTTPConnection = CheckingHTTPSConnection(
                         proxy[0], proxy[1], timeout=timeout, context=context,
                     )
                     conn.set_tunnel(parsed.hostname, parsed.port or 443)
                 else:
-                    conn = http.client.HTTPSConnection(
+                    conn = CheckingHTTPSConnection(
                         parsed.hostname, parsed.port or 443, timeout=timeout, context=context,
                     )
             elif proxy:

@@ -273,6 +273,29 @@ class SignIn(unittest.TestCase):
         self.assertIn("https://example.test/sign-in", linked)
         self.assertFalse(any(call[0] == "pop" for call in app.calls))
 
+    def test_no_code_says_none_was_made_and_names_the_issuer(self) -> None:
+        app = app_for(signed_in=False)
+
+        class Refused(FakeAuth):
+            def sign_in_code(self, show_code, cancel):  # type: ignore[no-untyped-def]
+                raise BrainError(
+                    "offline",
+                    "Certificate not trusted. Issued by Let's Encrypt, YE1. Could not reach Account Centre.",
+                    "Check your connection.",
+                )
+
+        app.context.auth = Refused(False)
+        login = Login()
+        login.enter(app)
+        login.key(Key("enter"), app)
+        text = show(login, app)
+        self.assertIn("No code was made.", text)
+        self.assertIn("Issued by Let's Encrypt, YE1.", text)
+        self.assertNotIn("---- ----", text)
+        self.assertNotIn("Enter this code", text)
+        self.assertNotIn("new code", text)
+        self.assertEqual(login.phase, "none")
+
     def test_approved_code_pops_and_sends_what_was_waiting(self) -> None:
         app = app_for(signed_in=False)
         sent: list[str] = []

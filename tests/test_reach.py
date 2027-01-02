@@ -92,6 +92,7 @@ class Reasons(unittest.TestCase):
             subject = {pair[0]: pair[1] for item in cert.get("subject", ()) for pair in item}
             names.append(subject.get("commonName"))
         self.assertIn("ISRG Root X1", names)
+        self.assertIn("ISRG Root X2", names)
         for path in (BRAIN, ROOT / "brain_cli" / "trust.py", ROOT / "brain_cli" / "auth.py", ROOT / "brain_cli" / "hub" / "client.py"):
             text = path.read_text(encoding="utf-8")
             self.assertNotIn("CERT_NONE", text, path.name)
@@ -147,6 +148,10 @@ class Reasons(unittest.TestCase):
         status, body = brain["account_request"]("/api/cli/device", {"deviceSecretHash": "abc"}, timeout=2)
         self.assertEqual(status, 0)
         self.assertEqual(body.get("error"), "Certificate not trusted.")
+        self.assertEqual(body.get("issuer"), "127.0.0.1")
+        from brain_cli.trust import reach_sentence
+
+        self.assertIn("Issued by 127.0.0.1.", reach_sentence("Account Centre", body))
         self.assertNotIn(KEY, str(body))
 
     def test_sign_in_screen_uses_the_reason(self) -> None:
@@ -213,6 +218,37 @@ class Reasons(unittest.TestCase):
         os.environ["BRAIN_ACCOUNT_ORIGIN"] = f"https://127.0.0.1:{good_port}"
         status, body = brain["account_request"]("/api/cli/device", {"deviceSecretHash": "abc"}, timeout=2)
         self.assertNotEqual(body.get("error"), "Certificate not trusted.")
+
+    def test_public_roots_verify_without_the_system_store(self) -> None:
+        from brain_cli.roots import PUBLIC_ROOTS
+        from brain_cli.trust import issuer_name
+
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.verify_mode = ssl.CERT_REQUIRED
+        context.check_hostname = True
+        context.load_verify_locations(cadata=PUBLIC_ROOTS)
+        self.assertGreaterEqual(PUBLIC_ROOTS.count("BEGIN CERTIFICATE"), 100)
+        self.assertNotIn("PRIVATE KEY", PUBLIC_ROOTS)
+        for host in ("densitysystems.tech", "mcp.densitylabs.tech"):
+            with socket.create_connection((host, 443), 10) as sock:
+                with context.wrap_socket(sock, server_hostname=host) as tls:
+                    der = tls.getpeercert(True)
+                    self.assertIn("Let's Encrypt", issuer_name(der))
+                    self.assertIn("YE1", issuer_name(der))
+
+    def test_no_code_is_not_a_prompt_to_type_one(self) -> None:
+        brain = load()
+        title, body, foot = brain["auth_panel"]("", "Certificate not trusted. Issued by Let's Encrypt, YE1.", False, "")
+        text = "\n".join([title, *body, foot])
+        self.assertIn("No code was made.", text)
+        self.assertIn("Let's Encrypt, YE1", text)
+        self.assertNotIn("---- ----", text)
+        self.assertNotIn("Enter this code", text)
+        self.assertNotIn("new code", text)
+        titled, lines, again = brain["auth_panel"]("1234 5678", "Waiting.", False, "https://densitysystems.tech")
+        shown = "\n".join([titled, *lines, again])
+        self.assertIn("1234 5678", shown)
+        self.assertIn("Enter this code", shown)
 
     def test_only_the_shipped_root_verifies_both_sites(self) -> None:
         from brain_cli.trust import ISRG_ROOT_X1

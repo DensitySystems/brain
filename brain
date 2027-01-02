@@ -31,7 +31,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from brain_cli.trust import client_context, create_connection, reach_reason, reach_sentence, url_opener
+from brain_cli.trust import checked_wrap, client_context, create_connection, failure_body, reach_sentence, url_opener
 
 try:
     import curses
@@ -42,7 +42,7 @@ try:
 except ImportError:
     termios = None
 
-VERSION = "0.3.6"
+VERSION = "0.3.7"
 USER_AGENT = "Density-Brain-CLI/" + VERSION
 
 # Printable ASCII, the ascii charset of the digital-rain pattern
@@ -903,11 +903,15 @@ def path_result(url: str, timeout: float = 4.0) -> str:
     try:
         sock = create_connection((host, port), timeout)
         if parts.scheme == "https":
-            tls = client_context().wrap_socket(sock, server_hostname=host)
+            tls = checked_wrap(sock, client_context(), host)
             sock = tls
         return ""
     except OSError as exc:
-        return reach_reason(exc)
+        body = failure_body(exc)
+        issuer = body.get("issuer")
+        if issuer:
+            return f"{body['error']} Issued by {issuer}."
+        return body["error"]
     finally:
         if sock is not None:
             try:
@@ -1033,7 +1037,7 @@ def post_json(
         raw = exc.read(8192)
         status = exc.code
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
-        return 0, {"error": reach_reason(exc)}
+        return 0, failure_body(exc)
     try:
         body = json.loads(raw.decode("utf-8", errors="replace") or "{}")
     except json.JSONDecodeError:
@@ -1185,6 +1189,24 @@ def code_sign_in(show_code, live=lambda: True) -> str:
         while live() and time.monotonic() < wake:
             time.sleep(0.2)
     return "That code expired." if live() else ""
+
+
+def auth_panel(code: str, status: str, running: bool, url: str) -> tuple[str, list[str], str]:
+    """The sign-in takeover. No code means do not ask for one."""
+    if not code:
+        lead = "Asking for a code." if running else "No code was made."
+        return "Sign in", ["", lead, "", status], "esc back"
+    body = [
+        "",
+        "Enter this code in Account Centre, under Secrets, then OAuth:",
+        url,
+        "",
+        "    " + code,
+        "",
+        status,
+    ]
+    foot = "esc back" if running else "enter new code    esc back"
+    return "Sign in with a code", body, foot
 
 
 def key_code(key):
@@ -2055,17 +2077,8 @@ class Landing:
         self._post_auth(self.auth_gen, ("note", "This device needs a new sign-in."))
 
     def paint_auth(self, rows: int, cols: int) -> None:
-        body = [
-            "",
-            "Enter this code in Account Centre, under Secrets, then OAuth:",
-            auth_page_url(),
-            "",
-            "    " + (self.auth_code or "---- ----"),
-            "",
-            self.auth_status,
-        ]
-        foot = "esc back" if self.auth_running else "enter new code    esc back"
-        self.paint_takeover(rows, cols, "Sign in with a code", body, foot, {4})
+        title, body, foot = auth_panel(self.auth_code, self.auth_status, self.auth_running, auth_page_url())
+        self.paint_takeover(rows, cols, title, body, foot, {4} if self.auth_code else set())
 
     def paint_signin(self, rows: int, cols: int) -> None:
         code = "> 8-digit code" if self.sign_choice == 0 else "  8-digit code"
