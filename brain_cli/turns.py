@@ -8,6 +8,7 @@ shown, not even for a moment. Talk before the first tool is cleared with a reset
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -30,10 +31,13 @@ from .contracts import (
     Workspace,
     clean,
 )
+from .images import FAILED, GENERATING, SLOW, ImageView, image_messages, picture_prompt, ready_line
 from .notes import first_open
 from .prompt import build
 
 MAX_STEPS = 12
+_POLL_S = 0.25
+_SLOW_S = 900.0
 
 _READS = {"read", "list", "search"}
 _CHANGES = {"write", "edit", "replace"}
@@ -68,8 +72,18 @@ class _Prepared:
 class Engine:
     """Turns.run. The backend is the hub; the workspace is the open folder, or none."""
 
-    def __init__(self, backend: Backend) -> None:
+    def __init__(
+        self,
+        backend: Backend,
+        *,
+        sleep: Callable[[float], None] | None = None,
+        slow_after: float = _SLOW_S,
+        poll_every: float = _POLL_S,
+    ) -> None:
         self.backend = backend
+        self._sleep = sleep or time.sleep
+        self._slow_after = slow_after
+        self._poll_every = poll_every
         self._auto = False
         self._closed = False
         self._shown: list[str] = []
@@ -104,6 +118,8 @@ class Engine:
             notice = first_open(workspace.root)
             if notice and not self._emit(emit, cancel, StatusEvent(notice)):
                 return
+        if self._image(thread, cancel, emit):
+            return
         steps: list[str] = []
         done_steps = 0
         read_full: dict[str, str] = {}
@@ -176,6 +192,70 @@ class Engine:
             if done_steps >= MAX_STEPS:
                 self._fail(emit, _steps_error())
                 return
+
+    def _image(
+        self,
+        thread: Thread,
+        cancel: Cancel,
+        emit: Callable[[TurnEvent], None],
+    ) -> bool:
+        """True when this turn asked for a picture and the chat was kept open.
+
+        A backend with no picture methods is left to ordinary chat.
+        """
+        latest = ""
+        for message in thread.messages:
+            if message.role == "you":
+                latest = message.text
+        prompt = picture_prompt(latest)
+        if prompt is None:
+            return False
+        start = getattr(self.backend, "start_image", None)
+        poll = getattr(self.backend, "poll_image", None)
+        if not callable(start) or not callable(poll):
+            return False
+        if not self._emit(emit, cancel, StatusEvent(GENERATING)):
+            return True
+        try:
+            job_id = start(prompt, image_messages(thread), cancel)
+        except BrainError as error:
+            self._image_line(emit, _image_problem(error))
+            return True
+        if not isinstance(job_id, str) or not job_id.strip():
+            self._image_line(emit, FAILED)
+            return True
+        begun = time.monotonic()
+        while not self._closed:
+            if self._stopped(emit, cancel):
+                return True
+            try:
+                view = poll(job_id.strip(), cancel)
+            except BrainError as error:
+                self._image_line(emit, _image_problem(error))
+                return True
+            if not isinstance(view, ImageView):
+                self._image_line(emit, FAILED)
+                return True
+            if view.state == "generating":
+                if time.monotonic() - begun >= self._slow_after:
+                    self._image_line(emit, SLOW)
+                    return True
+                self._sleep(self._poll_every)
+                continue
+            if view.state == "ready":
+                self._image_line(emit, ready_line(view))
+                return True
+            if view.state == "slow":
+                self._image_line(emit, SLOW)
+                return True
+            self._image_line(emit, FAILED)
+            return True
+        return True
+
+    def _image_line(self, emit: Callable[[TurnEvent], None], text: str) -> None:
+        """Finish in the same thread. A picture problem is not a closed chat."""
+        shown = text.strip() or FAILED
+        self._done(emit, Reply(shown))
 
     def _decide(
         self,
@@ -492,6 +572,14 @@ def _steps_error() -> BrainError:
 
 def _redact(text: str) -> str:
     return _KEY.sub("", text)
+
+
+def _image_problem(error: BrainError) -> str:
+    if error.code == "refused" and error.message == "Stopped.":
+        return error.message
+    if error.code == "timeout":
+        return SLOW
+    return FAILED
 
 
 def _redact_error(error: BrainError) -> BrainError:

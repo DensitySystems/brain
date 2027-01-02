@@ -416,7 +416,10 @@ class Chat:
             rows.pop()
         live = self._live_text()
         if self._status and not live:
-            rows.append(_line("status", self._status))
+            label = self._status
+            if self._busy(app) and label == "Generating image" and self._seconds > 0:
+                label = f"Generating image {self._seconds}s"
+            rows.append(_line("status", label))
         elif self._busy(app) and not live and not self._status:
             label = "thinking" if self._seconds <= 0 else f"thinking {self._seconds}s"
             rows.append(_line("status", label))

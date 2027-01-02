@@ -107,6 +107,22 @@ class ChatScreen(unittest.TestCase):
         self.assertNotIn("TOOL", settled)
         self.assertEqual(visible_answer("See\nTOOL list .\nNext"), "See\nNext")
 
+    def test_generating_image_stays_on_the_open_chat(self) -> None:
+        self.app.busy = True
+        self.app.thread.messages.append(Message("you", "Make a picture of a red square."))
+        self.screen.note(StatusEvent("Generating image"))
+        shown = frame(self.screen, self.app)
+        self.assertIn("Generating image", shown)
+        self.assertIn("Make a picture of a red square.", shown)
+        self.assertIn("New thread", shown)
+        self.assertNotIn("closed", shown)
+        self.screen._wait_from = self.screen.clock() - 2
+        self.assertTrue(self.screen.tick(self.app))
+        later = frame(self.screen, self.app)
+        self.assertIn("Generating image 2s", later)
+        self.assertIn("Make a picture of a red square.", later)
+        self.assertFalse(any(name == "pop" for name, _rest in self.app.calls))
+
     def test_steps_fold_and_unfold(self) -> None:
         self.screen.note(StepEvent("read app.py"))
         self.screen.note(StepEvent("list ."))

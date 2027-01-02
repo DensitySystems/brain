@@ -20,6 +20,7 @@ from collections.abc import Callable
 from typing import Any, NoReturn
 
 from brain_cli.contracts import BrainError, Cancel, Reply, Setting, clean
+from brain_cli.images import ImageView, image_from_payload
 from brain_cli.trust import client_context, connection_refused, create_connection, reach_reason
 
 from .frame import Response
@@ -29,6 +30,7 @@ PUBLIC_HUB = "https://mcp.densitylabs.tech/mcp"
 USER_AGENT = "Density-Brain-CLI/0.3.6"
 STREAM_IDLE = 30.0
 POLL = 0.05
+IMAGE_CALL_S = 20.0  # Under the public door. The picture itself is a later poll.
 _LOCAL = {"localhost", "127.0.0.1", "::1"}
 
 SETTINGS = [
@@ -108,6 +110,41 @@ def _from_status(code: int) -> BrainError:
     if code in (500, 502, 503, 504):
         return BrainError("down", "Brain is down right now.", "brain status", retry=True)
     return _protocol()
+
+
+def _image_messages(messages: list[dict[str, str]]) -> list[dict[str, str]]:
+    rows: list[dict[str, str]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        content = message.get("content")
+        if role in ("user", "assistant") and isinstance(content, str):
+            rows.append({"role": role, "content": content})
+    return rows
+
+
+def _image_view(message: Any) -> tuple[str, ImageView]:
+    fault = message.get("error") if isinstance(message, dict) else None
+    if isinstance(fault, dict):
+        raise BrainError("protocol", "The image failed.", "Try again.")
+    result = message.get("result") if isinstance(message, dict) else None
+    if not isinstance(result, dict):
+        raise BrainError("protocol", "The image failed.", "Try again.")
+    if result.get("isError"):
+        raise BrainError("protocol", "The image failed.", "Try again.")
+    structured = result.get("structuredContent")
+    if isinstance(structured, dict):
+        return image_from_payload(structured)
+    content = result.get("content") or []
+    raw = ""
+    if content and isinstance(content[0], dict):
+        raw = str(content[0].get("text") or "")
+    try:
+        payload = json.loads(raw) if raw else None
+    except json.JSONDecodeError:
+        payload = None
+    return image_from_payload(payload)
 
 
 def parse_result(message: Any) -> tuple[str, str]:
@@ -274,6 +311,50 @@ class Client:
             streamed = bool(pieces) and joined == text
             seconds = max(0.0, self._clock() - start)
             return Reply(text, output_id, seconds, streamed)
+
+    def start_image(self, prompt: str, messages: list[dict[str, str]], cancel: Cancel) -> str:
+        """Ask for a picture. The job id comes back at once. The file does not."""
+        message = self._tool(
+            "image.start",
+            {"prompt": prompt, "messages": _image_messages(messages)},
+            cancel,
+            IMAGE_CALL_S,
+        )
+        job_id, view = _image_view(message)
+        if view.state == "failed":
+            raise BrainError("protocol", "The image failed.", "Try again.")
+        if view.state == "slow":
+            raise BrainError("timeout", "The image is taking too long.", "The chat can go on.", retry=True)
+        if not job_id:
+            raise BrainError("protocol", "The image failed.", "Try again.")
+        return job_id
+
+    def poll_image(self, job_id: str, cancel: Cancel) -> ImageView:
+        """One short look. generating means the chat should keep waiting."""
+        message = self._tool("image.poll", {"job_id": job_id}, cancel, IMAGE_CALL_S)
+        _job, view = _image_view(message)
+        return view
+
+    def _tool(self, name: str, arguments: dict[str, Any], cancel: Cancel, timeout: float) -> Any:
+        with self._lock:
+            saved_timeout, saved_stream = self.timeout, self.stream
+            self.timeout = timeout
+            self.stream = False
+            try:
+                self._id += 1
+                payload = {
+                    "jsonrpc": "2.0",
+                    "id": self._id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments},
+                }
+                raw, headers = self._exchange(
+                    payload, cancel, lambda _chunk, _headers: None, self._clock(),
+                )
+                return _json_body(raw, headers)
+            finally:
+                self.timeout = saved_timeout
+                self.stream = saved_stream
 
     def _fetch_limit(self) -> int:
         self._id += 1
