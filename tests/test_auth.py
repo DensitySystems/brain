@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -505,6 +507,140 @@ class AuthCase(unittest.TestCase):
         self.assertEqual(STATUS.name, "status")
 
 
+class EitherDoor(AuthCase):
+    """The sign-in works when the hub answers, and when only Account Centre answers."""
+
+    def _door(self, answers: list[tuple[int, dict[str, Any]]]) -> _Box:
+        pending = list(answers)
+
+        def handler(_path: str, _body: bytes) -> tuple[int, dict[str, Any]]:
+            return pending.pop(0) if pending else (503, {"error": "unavailable"})
+
+        door = _server(handler)
+        self.addCleanup(door.close)
+        return door
+
+    def _sign(self, auth: DeviceAuth) -> list[str]:
+        shown: list[str] = []
+        auth.sign_in_code(lambda code, url: shown.append(code), Cancel())
+        return shown
+
+    def _ask(self, seen: list[tuple[str, str | None, bytes]]) -> dict[str, Any]:
+        asks = [row for row in seen if row[0] == "/api/cli/device"]
+        self.assertEqual(len(asks), 1)
+        self.assertIsNone(asks[0][1])
+        body = json.loads(asks[0][2].decode())
+        self.assertEqual(set(body), {"deviceSecretHash"})
+        self.assertIsNotNone(re.fullmatch(r"[0-9a-f]{64}", body["deviceSecretHash"]))
+        self.assertNotIn(KEY.encode(), asks[0][2])
+        return body
+
+    def test_the_hub_answer_is_enough(self) -> None:
+        hub = self._door([(200, {"userCode": "12345678", "expires_in": 600}), (200, {"status": "approved", "key": KEY})])
+        account = self._door([(500, {"error": "should not be asked"})])
+        auth = DeviceAuth(self.home, account.url, hub_url=hub.url + "/mcp", hub_check=lambda: True)
+        shown = self._sign(auth)
+        self.assertEqual(auth.key(), KEY)
+        self.assertEqual(account.seen, [])
+        self.assertEqual(len(shown), 1)
+        self.assertIsNotNone(re.fullmatch(r"\d{4} \d{4}", shown[0]))
+        self._ask(hub.seen)
+        polls = [row for row in hub.seen if row[0] == "/api/cli/device/poll"]
+        self.assertEqual(len(polls), 1)
+        poll = json.loads(polls[0][2].decode())
+        self.assertEqual(set(poll), {"deviceSecret"})
+        self.assertNotIn("deviceSecretHash", poll)
+
+    def test_account_centre_answers_when_the_hub_is_closed(self) -> None:
+        account = self._door([(200, {"userCode": "12345678", "expires_in": 600}), (200, {"status": "approved", "key": KEY})])
+        auth = DeviceAuth(self.home, account.url, hub_url="http://127.0.0.1:1/mcp", hub_check=lambda: True)
+        self._sign(auth)
+        self.assertEqual(auth.key(), KEY)
+        self._ask(account.seen)
+        self.assertEqual([row[0] for row in account.seen], ["/api/cli/device", "/api/cli/device/poll"])
+
+    def test_a_missing_hub_path_uses_account_centre(self) -> None:
+        hub = self._door([(404, {"error": "missing"})])
+        account = self._door([(200, {"userCode": "12345678", "expires_in": 600}), (200, {"status": "approved", "key": KEY})])
+        auth = DeviceAuth(self.home, account.url, hub_url=hub.url + "/mcp", hub_check=lambda: True)
+        self._sign(auth)
+        self.assertEqual(auth.key(), KEY)
+        self._ask(hub.seen)
+        self._ask(account.seen)
+        self.assertEqual([row[0] for row in hub.seen], ["/api/cli/device"])
+        self.assertEqual([row[0] for row in account.seen], ["/api/cli/device", "/api/cli/device/poll"])
+
+    def test_both_closed_still_names_account_centre(self) -> None:
+        auth = DeviceAuth(self.home, "http://127.0.0.1:1", hub_url="http://127.0.0.1:1/mcp", hub_check=lambda: True)
+        with self.assertRaises(BrainError) as caught:
+            auth.sign_in_code(lambda code, url: None, Cancel())
+        self.assertIn("Connection refused or blocked.", caught.exception.message)
+        self.assertIn("Could not reach Account Centre.", caught.exception.message)
+        self.assertNotIn(KEY, caught.exception.message)
+
+    def test_a_hub_that_stops_answering_checks_account_centre(self) -> None:
+        hub = self._door([(200, {"userCode": "12345678", "expires_in": 600}), (503, {"error": "unavailable"})])
+        account = self._door([(200, {"status": "approved", "key": KEY})])
+        auth = DeviceAuth(self.home, account.url, hub_url=hub.url + "/mcp", hub_check=lambda: True)
+        self._sign(auth)
+        self.assertEqual(auth.key(), KEY)
+        self.assertEqual([row[0] for row in hub.seen], ["/api/cli/device", "/api/cli/device/poll"])
+        self.assertEqual([row[0] for row in account.seen], ["/api/cli/device/poll"])
+        poll = json.loads(account.seen[0][2].decode())
+        self.assertEqual(set(poll), {"deviceSecret"})
+        self.assertNotIn(KEY, poll["deviceSecret"])
+
+    def test_legacy_program_uses_the_hub_when_it_answers(self) -> None:
+        import runpy
+
+        hub = self._door([(200, {"userCode": "12345678", "expires_in": 600}), (200, {"status": "approved", "key": KEY})])
+        account = self._door([(500, {"error": "should not be asked"})])
+        names = ("BRAIN_HOME", "BRAIN_HUB", "BRAIN_ACCOUNT_ORIGIN")
+        saved = {name: os.environ.get(name) for name in names}
+        os.environ["BRAIN_HOME"] = str(self.home)
+        os.environ["BRAIN_HUB"] = hub.url + "/mcp"
+        os.environ["BRAIN_ACCOUNT_ORIGIN"] = account.url
+        try:
+            program = runpy.run_path(str(Path(__file__).resolve().parent.parent / "brain"), run_name="brain_either")
+            shown: list[str] = []
+            text = program["code_sign_in"](shown.append)
+        finally:
+            for name, value in saved.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+        self.assertEqual(text, "")
+        self.assertEqual(account.seen, [])
+        self.assertEqual(len(shown), 1)
+        self._ask(hub.seen)
+        record = json.loads((self.home / "cli-device.json").read_text(encoding="utf-8"))
+        self.assertEqual(record.get("key"), KEY)
+
+    def test_an_untrusted_hub_certificate_uses_account_centre(self) -> None:
+        directory = Path(tempfile.mkdtemp())
+        cert = directory / "hub.pem"
+        key = directory / "hub.key"
+        made = subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-keyout", str(key), "-out", str(cert),
+                "-days", "1", "-nodes", "-subj", "/CN=127.0.0.1",
+                "-addext", "subjectAltName=IP:127.0.0.1",
+            ],
+            capture_output=True,
+        )
+        if made.returncode != 0:
+            self.skipTest("openssl could not make a certificate")
+        account = self._door([(200, {"userCode": "12345678", "expires_in": 600}), (200, {"status": "approved", "key": KEY})])
+        hub = _tls_door(str(cert), str(key))
+        self.addCleanup(hub.close)
+        auth = DeviceAuth(self.home, account.url, hub_url=hub.url + "/mcp", hub_check=lambda: True)
+        self._sign(auth)
+        self.assertEqual(auth.key(), KEY)
+        self._ask(account.seen)
+        self.assertEqual(hub.requests, 0)
+
+
 class _Box:
     def __init__(self, handler: Any) -> None:
         self.handler = handler
@@ -542,6 +678,46 @@ class _Box:
 
 def _server(handler: Any) -> _Box:
     return _Box(handler)
+
+
+class _TlsDoor:
+    def __init__(self, cert: str, key: str) -> None:
+        self.requests = 0
+        box = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                if length:
+                    self.rfile.read(length)
+                box.requests += 1
+                if self.path.endswith("/poll"):
+                    payload = {"status": "approved", "key": KEY}
+                else:
+                    payload = {"userCode": "12345678", "expires_in": 600}
+                raw = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key)
+        self.server.socket = context.wrap_socket(self.server.socket, server_side=True)
+        self.url = f"https://127.0.0.1:{self.server.server_port}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+def _tls_door(cert: str, key: str) -> _TlsDoor:
+    return _TlsDoor(cert, key)
 
 
 if __name__ == "__main__":

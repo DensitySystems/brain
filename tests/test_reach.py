@@ -50,6 +50,7 @@ def _listen() -> tuple[socket.socket, int]:
 class Reasons(unittest.TestCase):
     def setUp(self) -> None:
         self._saved = os.environ.get("BRAIN_ACCOUNT_ORIGIN")
+        self._hub = os.environ.get("BRAIN_HUB")
         self._cert_file = os.environ.get("SSL_CERT_FILE")
 
     def tearDown(self) -> None:
@@ -57,6 +58,10 @@ class Reasons(unittest.TestCase):
             os.environ.pop("BRAIN_ACCOUNT_ORIGIN", None)
         else:
             os.environ["BRAIN_ACCOUNT_ORIGIN"] = self._saved
+        if self._hub is None:
+            os.environ.pop("BRAIN_HUB", None)
+        else:
+            os.environ["BRAIN_HUB"] = self._hub
         if self._cert_file is None:
             os.environ.pop("SSL_CERT_FILE", None)
         else:
@@ -117,6 +122,7 @@ class Reasons(unittest.TestCase):
         brain = load()
         shown: list[str] = []
         os.environ["BRAIN_ACCOUNT_ORIGIN"] = "http://127.0.0.1:1"
+        os.environ["BRAIN_HUB"] = "http://127.0.0.1:1/mcp"
         text = brain["code_sign_in"](shown.append)
         self.assertIn("Connection refused or blocked.", text)
         self.assertIn("Could not reach Account Centre.", text)

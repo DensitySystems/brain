@@ -920,7 +920,41 @@ def _short_error(body: dict, fallback: str) -> str:
     return fallback
 
 
-def account_request(
+def hub_device_origin() -> str:
+    """Scheme and host of the hub. The sign-in path is not the chat path."""
+    raw = os.environ.get("BRAIN_HUB", "").strip()
+    if not raw:
+        try:
+            raw = load_mcp_url()
+        except (OSError, ValueError):
+            raw = MCP_URL
+    parts = urlsplit(raw)
+    host = (parts.hostname or "").lower()
+    local = parts.scheme == "http" and host in {"localhost", "127.0.0.1"} and not parts.username
+    remote = parts.scheme == "https" and bool(host) and not parts.username
+    if not (local or remote):
+        return ""
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{host}{port}"
+
+
+def sign_places() -> list[str]:
+    """Hub first, then Account Centre. Either one can issue the code."""
+    places: list[str] = []
+    hub = hub_device_origin()
+    if hub:
+        places.append(hub)
+    account = account_origin()
+    if account not in places:
+        places.append(account)
+    return places
+
+
+_CODE_ORIGIN = ""
+
+
+def post_json(
+    origin: str,
     path: str,
     payload: dict | None = None,
     headers: dict[str, str] | None = None,
@@ -928,7 +962,7 @@ def account_request(
 ) -> tuple[int, dict]:
     data = None if payload is None else json.dumps(payload).encode()
     req = urllib.request.Request(
-        account_origin() + path,
+        origin + path,
         data=data,
         method="POST",
         headers={
@@ -953,6 +987,15 @@ def account_request(
     except json.JSONDecodeError:
         body = {}
     return status, body if isinstance(body, dict) else {}
+
+
+def account_request(
+    path: str,
+    payload: dict | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 12,
+) -> tuple[int, dict]:
+    return post_json(account_origin(), path, payload, headers, timeout)
 
 
 def touch_device() -> str:
@@ -981,12 +1024,48 @@ def touch_device() -> str:
     return ""
 
 
+def _code_issued(status: int, body: dict) -> bool:
+    code = body.get("userCode")
+    return status == 200 and isinstance(code, str) and len(code) == 8 and code.isdigit()
+
+
 def register_device_code(secret: str) -> tuple[int, dict]:
-    return account_request("/api/cli/device", {"deviceSecretHash": code_hash(secret)})
+    """Ask the hub, then Account Centre. The ask sends only the hash."""
+    global _CODE_ORIGIN
+    payload = {"deviceSecretHash": code_hash(secret)}
+    account_result: tuple[int, dict] | None = None
+    last = (0, {})
+    for origin in sign_places():
+        status, body = post_json(origin, "/api/cli/device", payload)
+        last = (status, body)
+        if origin == account_origin():
+            account_result = last
+        if status == 409:
+            continue
+        if _code_issued(status, body):
+            _CODE_ORIGIN = origin
+            return status, body
+        if status in (0, 404, 503):
+            continue
+    return account_result or last
 
 
 def poll_device_code(secret: str) -> tuple[int, dict]:
-    return account_request("/api/cli/device/poll", {"deviceSecret": secret}, timeout=8)
+    """Check the place that issued the code. If it does not answer, check the other."""
+    global _CODE_ORIGIN
+    payload = {"deviceSecret": secret}
+    first = _CODE_ORIGIN or account_origin()
+    status, body = post_json(first, "/api/cli/device/poll", payload, timeout=8)
+    if status not in (0, 404, 503):
+        return status, body
+    for origin in sign_places():
+        if origin == first:
+            continue
+        status2, body2 = post_json(origin, "/api/cli/device/poll", payload, timeout=8)
+        if status2 not in (0, 404, 503):
+            _CODE_ORIGIN = origin
+            return status2, body2
+    return status, body
 
 
 def exchange_api_key(client_id: str, api_key: str) -> tuple[int, dict]:

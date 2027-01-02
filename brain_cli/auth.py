@@ -63,6 +63,18 @@ def clean_origin(raw: str) -> str:
     return f"{parts.scheme}://{host}{port}"
 
 
+def device_origin(raw: str) -> str:
+    """Scheme and host of a hub URL. Empty when the URL would not be safe to ask."""
+    parts = urlsplit((raw or "").strip())
+    host = (parts.hostname or "").lower()
+    local = parts.scheme == "http" and host in {"localhost", "127.0.0.1"} and not parts.username
+    remote = parts.scheme == "https" and bool(host) and not parts.username
+    if not (local or remote):
+        return ""
+    port = f":{parts.port}" if parts.port else ""
+    return f"{parts.scheme}://{host}{port}"
+
+
 def _short(body: dict[str, Any], fallback: str, hidden: list[str]) -> str:
     error = body.get("error")
     if not isinstance(error, str) or not error or len(error) >= 80 or "\n" in error:
@@ -97,6 +109,7 @@ class DeviceAuth:
         self.version = version
         self.issue = ""
         self.minutes_left = 0
+        self._code_at = ""
         self._hidden: list[str] = []
 
     def state(self, check: bool = False) -> str:
@@ -152,9 +165,7 @@ class DeviceAuth:
                 raise BrainError("timeout", "That code expired.", "Ask for a new one.")
             told_minute = self._tell(show, code, url, deadline, told_minute)
             try:
-                status, body = self._request(
-                    "/api/cli/device/poll", {"deviceSecret": secret}, None, min(8.0, left), cancel,
-                )
+                status, body = self._poll_code(secret, min(8.0, left), cancel)
             except BrainError:
                 raise
             state = body.get("status") if isinstance(body.get("status"), str) else ""
@@ -213,39 +224,93 @@ class DeviceAuth:
         up = self.hub_check() if self.hub_check is not None else _hub_up(self.hub_url, self.version)
         return "" if up else "hub"
 
+    def _code_places(self) -> list[tuple[str, str]]:
+        """Hub first, then Account Centre. An injected post stands in for one place."""
+        if self._post is not None:
+            return [("Account Centre", self.origin)]
+        places: list[tuple[str, str]] = []
+        hub = device_origin(self.hub_url)
+        if hub and hub != self.origin:
+            places.append(("the hub", hub))
+        places.append(("Account Centre", self.origin))
+        return places
+
+    def _issued(self, status: int, body: dict[str, Any]) -> tuple[float, str] | None:
+        code = body.get("userCode")
+        if status != 200 or not isinstance(code, str) or len(code) != 8 or not code.isdigit():
+            return None
+        window = CODE_WINDOW
+        expires = body.get("expires_in")
+        if isinstance(expires, (int, float)) and not isinstance(expires, bool) and 0 < expires < window:
+            window = float(expires)
+        return window, f"{code[:4]} {code[4:]}"
+
     def _begin(self, cancel: Cancel) -> tuple[str, float, str]:
         deadline = self.clock.now() + CODE_WINDOW
+        places = self._code_places()
+        status = 0
+        body: dict[str, Any] = {}
         while not cancel.cancelled and self.clock.now() < deadline:
-            secret = ""
-            status = 0
-            body: dict[str, Any] = {}
+            account_status = 0
+            account_body: dict[str, Any] = {}
+            saw_account = False
             for _ in range(3):
                 if cancel.cancelled:
                     raise BrainError("refused", "Stopped.")
                 secret = secrets.token_urlsafe(32)
                 self._hide(secret)
-                status, body = self._request(
-                    "/api/cli/device",
-                    {"deviceSecretHash": hashlib.sha256(secret.encode()).hexdigest()},
-                    None, 12, cancel,
-                )
-                if status != 409:
+                digest = hashlib.sha256(secret.encode()).hexdigest()
+                conflict = False
+                for name, origin in places:
+                    if cancel.cancelled:
+                        raise BrainError("refused", "Stopped.")
+                    status, body = self._request(
+                        "/api/cli/device",
+                        {"deviceSecretHash": digest},
+                        None, 12, cancel, origin,
+                    )
+                    if name == "Account Centre":
+                        saw_account = True
+                        account_status, account_body = status, body
+                    if status == 409:
+                        conflict = True
+                        continue
+                    issued = self._issued(status, body)
+                    if issued is not None:
+                        window, shown = issued
+                        self._code_at = origin
+                        return secret, self.clock.now() + window, shown
+                if not conflict:
                     break
+            if saw_account:
+                status, body = account_status, account_body
             if status == 0:
                 raise BrainError("offline", reach_sentence("Account Centre", body), "Check your connection.")
             if status == 404:
                 raise BrainError("down", "Account Centre does not have this sign-in yet.", "Try again later.")
-            code = body.get("userCode")
-            if status != 200 or not isinstance(code, str) or len(code) != 8 or not code.isdigit():
-                raise BrainError("down", _short(body, "Account Centre did not issue a code.", self._hidden), "Try again.")
-            window = CODE_WINDOW
-            expires = body.get("expires_in")
-            if isinstance(expires, (int, float)) and not isinstance(expires, bool) and 0 < expires < window:
-                window = float(expires)
-            return secret, self.clock.now() + window, f"{code[:4]} {code[4:]}"
+            raise BrainError("down", _short(body, "Account Centre did not issue a code.", self._hidden), "Try again.")
         if cancel.cancelled:
             raise BrainError("refused", "Stopped.")
         raise BrainError("offline", reach_sentence("Account Centre", body), "Check your connection.")
+
+    def _poll_code(self, secret: str, timeout: float, cancel: Cancel) -> tuple[int, dict[str, Any]]:
+        """Ask the place that issued the code. If it does not answer, ask the other."""
+        origin = self._code_at or self.origin
+        status, body = self._request(
+            "/api/cli/device/poll", {"deviceSecret": secret}, None, timeout, cancel, origin,
+        )
+        if self._post is not None or status not in (0, 404, 503):
+            return status, body
+        for _name, other in self._code_places():
+            if other == origin:
+                continue
+            status2, body2 = self._request(
+                "/api/cli/device/poll", {"deviceSecret": secret}, None, timeout, cancel, other,
+            )
+            if status2 not in (0, 404, 503):
+                self._code_at = other
+                return status2, body2
+        return status, body
 
     def _tell(self, show: Callable[[str, str], None], code: str, url: str, deadline: float, previous: int) -> int:
         left = deadline - self.clock.now()
@@ -284,6 +349,7 @@ class DeviceAuth:
         key: str | None,
         timeout: float,
         cancel: Cancel,
+        origin: str = "",
     ) -> tuple[int, dict[str, Any]]:
         if cancel.cancelled:
             raise BrainError("refused", "Stopped.")
@@ -294,7 +360,7 @@ class DeviceAuth:
             if self._post is not None:
                 status, body = self._post(path, payload, headers, timeout, cancel)
             else:
-                status, body = _http(self.origin, path, payload, headers, timeout, self.version)
+                status, body = _http(origin or self.origin, path, payload, headers, timeout, self.version)
         except BrainError as exc:
             raise BrainError(exc.code, self._scrub(exc.message), self._scrub(exc.hint)) from None
         except OSError as exc:
