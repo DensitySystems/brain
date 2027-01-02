@@ -1,5 +1,6 @@
 """Each connection failure names its reason. Certificate checking stays on."""
 
+import http.server
 import os
 import socket
 import ssl
@@ -260,6 +261,88 @@ class Reasons(unittest.TestCase):
             tls.close()
         except OSError:
             conn.close()
+
+
+class Hello(unittest.TestCase):
+    """A fresh start asks the hub to say hello, and sends no key."""
+
+    MARK = "Until you sign in, this hello is the only open reply."
+    WAITING = "The hub is not answering hellos yet. Sign-in goes through densitysystems.tech."
+    SAID = (
+        "Hi. This is Density Labs, an assistant you can reach from an MCP client. "
+        "To sign in, use an Account Centre key or the sign-in page your client opened. "
+        "Until you sign in, this hello is the only open reply."
+    )
+
+    def setUp(self) -> None:
+        self._hub = os.environ.get("BRAIN_HUB")
+        self.seen: list[tuple[str, str | None]] = []
+
+    def tearDown(self) -> None:
+        if self._hub is None:
+            os.environ.pop("BRAIN_HUB", None)
+        else:
+            os.environ["BRAIN_HUB"] = self._hub
+
+    def _serve(self, pages: dict[str, tuple[int, str]]) -> int:
+        seen = self.seen
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_args: object) -> None:
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                path = self.path.split("?", 1)[0]
+                seen.append((path, self.headers.get("Authorization")))
+                code, text = pages.get(path, (404, ""))
+                raw = text.encode()
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return server.server_port
+
+    def test_the_hub_hello_is_read_with_no_key(self) -> None:
+        port = self._serve({"/mcp": (200, self.SAID + "\n"), "/hello": (500, "should not be read")})
+        os.environ["BRAIN_HUB"] = f"http://127.0.0.1:{port}/mcp"
+        brain = load()
+        heard = brain["hub_hello"]()
+        self.assertEqual(heard, self.SAID)
+        self.assertEqual(brain["hello_notice"](), self.SAID)
+        self.assertEqual(self.seen, [("/mcp", None), ("/mcp", None)])
+        self.assertNotIn(KEY, heard)
+
+    def test_a_hub_that_is_not_saying_hello_names_that(self) -> None:
+        denied = '{"error":"unauthorized"}'
+        port = self._serve({"/mcp": (401, denied), "/hello": (401, denied)})
+        os.environ["BRAIN_HUB"] = f"http://127.0.0.1:{port}/mcp"
+        brain = load()
+        self.assertEqual(brain["hub_hello"](), "")
+        notice = brain["hello_notice"]()
+        self.assertEqual(notice, self.WAITING)
+        self.assertEqual([row[0] for row in self.seen], ["/mcp", "/hello", "/mcp", "/hello"])
+        self.assertTrue(all(row[1] is None for row in self.seen))
+        self.assertNotIn(KEY, notice)
+        self.assertNotIn("unauthorized", notice)
+
+    def test_hello_on_the_second_path_is_enough(self) -> None:
+        port = self._serve({"/mcp": (401, '{"error":"unauthorized"}'), "/hello": (200, self.SAID + "\n")})
+        os.environ["BRAIN_HUB"] = f"http://127.0.0.1:{port}/mcp"
+        brain = load()
+        self.assertEqual(brain["hub_hello"](), self.SAID)
+        self.assertEqual([row[0] for row in self.seen], ["/mcp", "/hello"])
+        self.assertTrue(all(row[1] is None for row in self.seen))
+
+    def test_a_silent_host_is_asked_once(self) -> None:
+        os.environ["BRAIN_HUB"] = "http://127.0.0.1:1/mcp"
+        brain = load()
+        self.assertEqual(brain["hub_hello"](), "")
+        self.assertEqual(brain["hello_notice"](), self.WAITING)
 
 
 if __name__ == "__main__":

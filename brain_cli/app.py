@@ -389,11 +389,37 @@ class App:
         if name == "ctrl+n":
             self._new_thread()
             return
+        if name == "ctrl+g":
+            self._open_editor()
+            return
         if name == "enter":
             self._send_draft()
             return
         if name == "up" and self.queue:
             self.unqueue()
+
+    def _open_editor(self) -> None:
+        """Ctrl-G. The screen hands this key back so the app can give the terminal to the editor."""
+        try:
+            from brain_cli.local.editor import edit
+        except ImportError:
+            return
+        current = self.draft.text if isinstance(getattr(self.draft, "text", None), str) else ""
+
+        def work() -> int:
+            try:
+                edited = edit(current)
+            except Exception:
+                return 1
+            if hasattr(self.draft, "set"):
+                self.draft.set(edited)
+            self._save_unsent()
+            return 0
+
+        try:
+            self.terminal.suspend(work)
+        except Exception:
+            return
 
     def _ctrl_c(self) -> None:
         # Stop an answer, else clear the draft, else a second press inside the window quits.

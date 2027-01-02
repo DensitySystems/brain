@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from brain_cli.contracts import BrainError, Command, Context
 from brain_cli.crash import MARKER, failures, restore
 from brain_cli.debug import log, scrub
+from brain_cli.settings import _toml_line
 
 INDEX = "index"
 PROBE_TIMEOUT = 2.0
@@ -359,7 +360,8 @@ def _settings(home: Path, settings: Any) -> Check:
         except OSError:
             return Check("settings", "fail", "Settings could not be read.", "brain config")
         except tomllib.TOMLDecodeError as err:
-            return Check("settings", "fail", f"Settings could not be read, line {err.lineno}.", "brain config")
+            # 3.11 and 3.13 put the line in the message. 3.14 and later set lineno.
+            return Check("settings", "fail", f"Settings could not be read, line {_toml_line(err)}.", "brain config")
     try:
         settings.get("hub.url")
         settings.origin("hub.url")

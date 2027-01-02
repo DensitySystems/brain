@@ -42,7 +42,7 @@ try:
 except ImportError:
     termios = None
 
-VERSION = "0.3.2"
+VERSION = "0.3.3"
 USER_AGENT = "Density-Brain-CLI/" + VERSION
 
 # Printable ASCII, the ascii charset of the digital-rain pattern
@@ -116,6 +116,9 @@ PROJECTS = HOME / "agentic" / "projects"
 LANDING = Path(__file__).resolve().parent
 LOCAL = re.compile(r"http://(localhost|127\.0\.0\.1)(:\d+)?(/|$)")  # Plain http only on this computer.
 MCP_URL = "https://mcp.densitylabs.tech/mcp"
+# The staged hub hello ends with this sentence. A reply that lacks it is not a hello.
+HELLO_MARK = "Until you sign in, this hello is the only open reply."
+HELLO_WAITING = "The hub is not answering hellos yet. Sign-in goes through densitysystems.tech."
 SEEDS = (
     (
         "00-stage.md",
@@ -938,6 +941,55 @@ def hub_device_origin() -> str:
     return f"{parts.scheme}://{host}{port}"
 
 
+def _read_unkeyed(url: str, timeout: float) -> tuple[str, bool]:
+    """A GET with no key. The body, and whether the host answered at all."""
+    request = urllib.request.Request(
+        url,
+        method="GET",
+        headers={"Accept": "text/plain, application/json", "User-Agent": USER_AGENT},
+    )
+    try:
+        with _url_opener().open(request, timeout=timeout) as resp:
+            raw = resp.read(8192)
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read(8192)
+        except OSError:
+            raw = b""
+    except (urllib.error.URLError, TimeoutError, OSError):
+        return "", False
+    return raw.decode("utf-8", "replace"), True
+
+
+def hub_hello() -> str:
+    """The hub's hello, with no key. Empty when that door is not answering.
+
+    The staged door answers a plain GET of /mcp and of /hello on the hub host.
+    """
+    origin = hub_device_origin()
+    if not origin:
+        return ""
+    for path in ("/mcp", "/hello"):
+        text, answered = _read_unkeyed(origin + path, 3.0)
+        if HELLO_MARK in text:
+            for line in text.splitlines():
+                if HELLO_MARK in line:
+                    return " ".join(line.split())
+            return " ".join(text.split())
+        if not answered:
+            return ""
+    return ""
+
+
+def hello_notice() -> str:
+    """What a start with no sign-in says. The hub's hello, or one plain sentence."""
+    try:
+        heard = hub_hello()
+    except Exception:
+        heard = ""
+    return heard or HELLO_WAITING
+
+
 def sign_places() -> list[str]:
     """Hub first, then Account Centre. Either one can issue the code."""
     places: list[str] = []
@@ -1235,6 +1287,7 @@ class Landing:
         self.quitting = False
         self.device_ready = device_locally_live()
         self.home_focus = "type" if self.device_ready else "signin"
+        self.hello_line = "" if self.device_ready else hello_notice()
         self.sign_choice = 0
         self.client_id = ""
         self.api_key = ""
@@ -1591,10 +1644,13 @@ class Landing:
                 tip = "^X again deletes this thread for good. Any other key keeps it."
             self.put(rows - 1, max(0, (cols - len(tip)) // 2), tip, dim)
             return
-        full = "^N new thread    ^R threads    ^P open folder    F1 help    ^Q quit"
-        short = "^N new  ^R threads  ^P folder  ^Q quit"
-        hint = full if cols > len(full) + 2 else short
-        self.put(rows - 2, max(0, (cols - len(hint)) // 2), hint, steady)
+        if not self.device_ready and self.hello_line:
+            self.put(rows - 2, 1, self.hello_line, steady)
+        else:
+            full = "^N new thread    ^R threads    ^P open folder    F1 help    ^Q quit"
+            short = "^N new  ^R threads  ^P folder  ^Q quit"
+            hint = full if cols > len(full) + 2 else short
+            self.put(rows - 2, max(0, (cols - len(hint)) // 2), hint, steady)
         origin = 2
         if not self.device_ready:
             origin = self.paint_sign_prompt(rows, cols) + 2
@@ -2976,6 +3032,8 @@ def cmd_login(args) -> int:
             key = sys.stdin.readline()
         wrong = key_sign_in(CLI_CLIENT_ID, key.strip()) if key.strip() else "No API key given."
     else:
+        print(hello_notice())
+
         def show(code: str) -> None:
             print(f"Open  {auth_page_url()}")
             print("Go to Secrets, then OAuth, and enter this code:")

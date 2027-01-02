@@ -204,8 +204,6 @@ class Chat:
         if event == Key("t", ctrl=True):
             app.push("threads")  # type: ignore[attr-defined]
             return True
-        if event == Key("g", ctrl=True):
-            return self._edit_external(app)
         if event == Key("d", ctrl=True) and not self._draft(app):
             return False
         if event.name in ("f1",) or (event.name == "?" and not self._draft(app) and not event.ctrl):
@@ -643,32 +641,12 @@ class Chat:
             self._set_draft(app, text)
             app.notify("Run this on this computer? Enter again to allow it.")  # type: ignore[attr-defined]
             return
-        command = text[1:].strip()
-        if not command:
+        if not text[1:].strip():
             app.notify("Type a command after the !.")  # type: ignore[attr-defined]
             return
-        try:
-            from brain_cli.local.shell import run
-        except ImportError:
-            self._set_draft(app, text)
-            app.notify("Commands typed here need the tools on this computer.")  # type: ignore[attr-defined]
-            return
-        from brain_cli.contracts import Cancel
-
-        chunks: list[str] = []
-        cwd = str(app.context.cwd)  # type: ignore[attr-defined]
-        workspace = app.workspace  # type: ignore[attr-defined]
-        if workspace is not None:
-            cwd = str(workspace.root)
-        try:
-            run(command, cwd, chunks.append, Cancel())
-        except BrainError as error:
-            app.notify(error.message)  # type: ignore[attr-defined]
-            return
-        shown = "".join(chunks).strip()
-        body = f"! {command}" if not shown else f"! {command}\n{shown}"
-        self._items.append(Item("note", body))
-        self.follow = True
+        # The shell runs only from its own key gate. This screen cannot start it.
+        self._set_draft(app, text)
+        app.notify("Commands typed here need the tools on this computer.")  # type: ignore[attr-defined]
 
     def _slash(self, app: object, text: str) -> None:
         name, _, arg = text[1:].partition(" ")
@@ -744,22 +722,6 @@ class Chat:
         else:
             self._back = max(0, self._back - 1)
         self._set_draft(app, yours[self._back])
-
-    def _edit_external(self, app: object) -> bool:
-        try:
-            from brain_cli.local.editor import edit
-        except ImportError:
-            return False
-        current = self._draft(app)
-
-        def work() -> str:
-            return edit(current)
-
-        def then(text: object) -> None:
-            self._set_draft(app, str(text))
-
-        app.call(work, then)  # type: ignore[attr-defined]
-        return True
 
     def _scroll_by(self, delta: int) -> None:
         height = max(1, self._height)
